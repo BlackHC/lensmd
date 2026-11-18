@@ -1,0 +1,72 @@
+# Presubmit setup
+
+`.github/workflows/lenses.yml` has two jobs.
+
+| Job | Secrets | What it does |
+|-----|---------|--------------|
+| `lint` | none | unit tests, `lens lint`, `lens copilot --check`, `lens affected` |
+| `check` | agent credentials | `lens check --base <base.sha> --head <head.sha>` with Claude Code, only for the affected lenses |
+
+## Enable the agent check
+
+Add **one** of these repository secrets:
+
+```bash
+# API key (billed per token)
+gh secret set ANTHROPIC_API_KEY
+
+# or a long-lived token for a Claude subscription
+claude setup-token          # prints a token
+gh secret set CLAUDE_CODE_OAUTH_TOKEN
+```
+
+Without a secret, the `check` job fails with an explicit error instead of
+passing silently. Then make `lenses / check` a **required status check** in the
+branch protection rules or ruleset for `main`.
+
+## Safety model
+
+- The workflow triggers on `pull_request` only, never `pull_request_target`,
+  with `contents: read`. PRs from forks don't receive secrets, so their `check`
+  job fails with the "no credentials" error. Maintainers can re-run the check
+  locally (`lens check --base origin/main`).
+- The `check` job runs the `lens` tool from the PR's **base** commit. Code on
+  the PR branch never executes in the job that holds credentials. The agent
+  only *reads* the PR's files: Claude gets Read, Grep and Glob, with no shell.
+  It also ignores the checkout's project settings and MCP config
+  (`--setting-sources user --strict-mcp-config`), so a PR can't add hooks that
+  would run next to the credentials. The lens checker's own presubmit lens found
+  this hole.
+- Results go to the job summary (including proposed notes) and to a
+  `lens-report.json` artifact. GitHub annotations point at file:line. CI never
+  pushes commits.
+
+## Local equivalent
+
+```bash
+uv run lens check                    # vs. merge-base with origin/main, incl. uncommitted
+uv run lens check --agent codex      # use Codex instead (read-only sandbox)
+uv run lens check --all --force      # full audit of every lens
+uv run lens prompt <lens>            # print the exact prompt, for any other agent
+```
+
+## GitHub Copilot
+
+Copilot has no headless CLI-style gate in this setup yet, so it gets lenses
+through **path-specific custom instructions**:
+
+```bash
+uv run lens copilot          # writes .github/instructions/lens--*.instructions.md
+```
+
+Each generated file has an `applyTo` glob built from the lens's scope and
+contains the lens text. GitHub Copilot code review and the Copilot coding agent
+load these automatically for matching files. To get Copilot reviews on every
+PR, enable "Automatically request Copilot code review" in a ruleset. This is
+**advisory**: Copilot comments, it doesn't gate. The `lint` job enforces that
+the generated files stay in sync with the lenses (`lens copilot --check`).
+
+To use the Copilot CLI (or any other agent) as the gate instead,
+`--agent 'cmd:<command>'` sends the prompt on stdin and parses the JSON
+verdict from stdout. This backend is **unsandboxed and untested with Copilot**;
+treat it as a starting point.

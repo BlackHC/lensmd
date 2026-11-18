@@ -24,6 +24,7 @@ jobs:
       - run: uv run pytest -q
       - run: cd examples/bookshop && uv run --with pytest pytest -q
       - run: uv run lens lint
+      - run: uv run lens copilot --check
       - name: Affected lenses
         if: github.event_name == 'pull_request'
         run: |
@@ -45,6 +46,22 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
+      # Trusted tool: run `lens` from the PR's *base* commit, so code from the PR
+      # branch never executes in a job that holds agent credentials. The agent
+      # only reads the PR's files (Read/Grep/Glob, no shell).
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .lens-tool
+      - name: Pick lens tool
+        run: |
+          echo ".lens-tool/" >> .git/info/exclude
+          if grep -qs '^name = "lenses"' .lens-tool/pyproject.toml; then
+            echo "LENS_TOOL=.lens-tool" >> "$GITHUB_ENV"
+          else
+            echo "::warning title=lenses::Base commit has no lens tool (bootstrap PR); using the PR's own copy."
+            echo "LENS_TOOL=." >> "$GITHUB_ENV"
+          fi
       - uses: astral-sh/setup-uv@v6
       - uses: actions/setup-node@v4
         with:
@@ -60,7 +77,7 @@ jobs:
       - run: npm install -g @anthropic-ai/claude-code
       - name: lens check
         run: |
-          uv run lens check --agent claude \
+          uv run --project "$LENS_TOOL" lens check --agent claude \
             --base ${{ github.event.pull_request.base.sha }} \
             --head ${{ github.event.pull_request.head.sha }} \
             --report lens-report.json

@@ -90,6 +90,20 @@ def test_pass_with_error_findings_becomes_fail():
     assert r.verdict == "fail"
 
 
+def test_malformed_findings_is_error():
+    assert to_result(LENS, {"verdict": "pass", "findings": ["oops"]}, "").verdict == "error"
+
+
+def test_copilot_sync(repo):
+    assert cli.main(["-C", str(repo), "copilot", "--check"]) == 1
+    assert cli.main(["-C", str(repo), "copilot"]) == 0
+    out = repo / ".github/instructions/lens--pkg--api.instructions.md"
+    assert 'applyTo: "pkg/*,pkg/handlers/**"' in out.read_text()
+    assert cli.main(["-C", str(repo), "copilot", "--check"]) == 0
+    (repo / "pkg/api.lens.md").unlink()
+    assert cli.main(["-C", str(repo), "copilot"]) == 0 and not out.exists()
+
+
 def test_extract_json_from_fence():
     assert extract_json('blah\n```json\n{"verdict": "pass"}\n```\n')["verdict"] == "pass"
 

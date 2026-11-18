@@ -42,7 +42,14 @@ The lens tool is the thing that enforces lenses, so it gets one too.
 
 ## Agents are read-only
 
-- The Claude backend restricts tools to Read, Grep, Glob and read-only git
-  commands; the Codex backend runs in the `read-only` sandbox. The tool itself
-  only writes notes when `--write-notes` is passed, and writes its pass cache
-  inside the git directory (never into the working tree).
+- The Claude backend gives the agent only Read, Grep and Glob (no Bash: even
+  "read-only" git subcommands accept `--output=<file>`), and never loads the
+  checked-out repo's project/local settings (hooks, plugins) or MCP servers,
+  since that code may come from an untrusted PR; the Codex backend runs
+  in the `read-only` sandbox. The generic `cmd:` backend is the caller's
+  responsibility and is documented as unsandboxed.
+- `lens check` writes into the working tree only (a) notes, when
+  `--write-notes` is passed, and (b) the files named by `--report`/`--summary`.
+  Its pass cache lives in the git directory. `lens new` and `lens copilot` are
+  the only other commands that write files. `lens copilot` only removes files it
+  generated itself (recognised by its marker comment).

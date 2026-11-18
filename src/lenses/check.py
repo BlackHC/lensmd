@@ -115,9 +115,8 @@ the code is the source of truth for behaviour, the lens is the source of truth
 for intent. Your job is to find disagreements between them so a human can
 resolve each one deliberately.
 
-You are running READ-ONLY. Do not modify files. Use your tools to read the
-in-scope files and run read-only git commands (git diff, git log, git show) if
-you need more context than is shown below.
+You are running READ-ONLY. Do not modify files. Use your tools to read and
+search the in-scope files; the relevant diff is included below.
 
 ## The lens
 
@@ -208,7 +207,7 @@ def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
         diff = git.diff(root, base or "HEAD", head, diff_paths)
         diff_desc = f"{base[:12] if base else 'HEAD'}...{head[:12] if head else 'working tree'}"
         if len(diff) > MAX_DIFF_CHARS:
-            diff = diff[:MAX_DIFF_CHARS] + "\n... [diff truncated; run `git diff` for the rest]"
+            diff = diff[:MAX_DIFF_CHARS] + "\n... [diff truncated; read the files for the rest]"
             diff_desc += ", truncated"
 
     notes_file = root / lens.notes_path
@@ -278,16 +277,17 @@ def to_result(lens: Lens, obj: dict | None, raw: str) -> Result:
     findings = obj.get("findings") or []
     if verdict not in ("pass", "fail", "uncertain"):
         return Result(lens.path, "error", f"invalid verdict {verdict!r}", raw=raw)
+    if not isinstance(findings, list) or not all(isinstance(f, dict) for f in findings):
+        return Result(lens.path, "error", "malformed findings in agent output", raw=raw)
     if verdict == "pass" and any(f.get("severity") == "error" for f in findings):
         verdict = "fail"  # don't trust a pass that reports errors
     return Result(lens.path, verdict, obj.get("summary", ""), findings,
                   obj.get("notes", ""), raw)
 
 
-READ_ONLY_TOOLS = [
-    "Read", "Grep", "Glob",
-    "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git ls-files:*)",
-]
+# No Bash at all: even "read-only" git subcommands accept --output=<file>.
+# The diff is already in the prompt, so file reads and search are enough.
+READ_ONLY_TOOLS = ["Read", "Grep", "Glob"]
 
 
 def run_claude(root: Path, prompt: str, model: str | None, timeout: int) -> tuple[dict | None, str]:
@@ -295,9 +295,13 @@ def run_claude(root: Path, prompt: str, model: str | None, timeout: int) -> tupl
         "claude", "-p",
         "--output-format", "json",
         "--json-schema", json.dumps(VERDICT_SCHEMA),
-        "--tools", "Read,Grep,Glob,Bash",
+        "--tools", ",".join(READ_ONLY_TOOLS),
         "--allowedTools", *READ_ONLY_TOOLS,
         "--permission-mode", "dontAsk",
+        # The checked-out code may be untrusted (a PR): never load its project
+        # settings (hooks, plugins) or MCP servers.
+        "--setting-sources", "user",
+        "--strict-mcp-config",
     ]
     if model:
         cmd += ["--model", model]
@@ -335,7 +339,8 @@ def run_codex(root: Path, prompt: str, model: str | None, timeout: int) -> tuple
 
 def run_command(command: str):
     """Generic backend: prompt on stdin, answer (containing the JSON) on stdout.
-    Use for Copilot CLI or any other agent, e.g. --agent 'cmd:copilot -p -'."""
+    Use for Copilot CLI or any other agent, e.g. --agent 'cmd:copilot -p -'.
+    UNSANDBOXED: the command runs with your permissions; sandbox it yourself."""
     def runner(root: Path, prompt: str, model: str | None, timeout: int):
         proc = subprocess.run(shlex.split(command), cwd=root, input=prompt,
                               capture_output=True, text=True, timeout=timeout)
