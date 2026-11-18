@@ -10,18 +10,21 @@ examples/bookshop/
   .lenses/pricing.cache.md ← agent-owned cache: where each claim lives, how to check it
 ```
 
-Change `max(candidates)` to `sum(candidates)` and the presubmit fails (Codex output, abridged):
+Change `max(candidates)` to `sum(candidates)` and the presubmit fails (real Codex output):
 
 ```
-❌ examples/bookshop/pricing.lens.md: fail — The changed code now stacks member and bulk discounts…
-   [error/lens-outdated] examples/bookshop/pricing.py:35
-     claim: "Discounts never stack: when several apply, only the single largest one is used."
-     suggestion: If stacking is the intended new rule, update the lens… otherwise restore max(candidates).
+❌ examples/bookshop/pricing.lens.md: fail (27s) — The changed discount selection now adds all applicable
+   discount percentages, so member and bulk discounts stack. …
+   [error/drift] examples/bookshop/pricing.py:35
+     claim: Discounts never stack: when several apply, only the single largest one is used.
+     When both conditions apply, `candidates` contains 0, 10, and 15, and `sum(candidates)` returns 25. …
+     suggestion: Either restore selection of the largest candidate, such as `return max(candidates)`, to
+     match the lens, or deliberately update the lens to state that discounts stack …
 ```
 
-Edit the lens to say the member discount is 12% while the code says 10%, and it fails the
-other way (`code-violates-lens` at `pricing.py:7`). Either way a human decides which side
-is right. These are real outputs from Codex and Claude on this repo.
+The agent can't know whether that's a bug or an unrecorded rule change, so it reports `drift`
+and offers both fixes. Edit the lens to say the member discount is 12% while the code says 10%, and the
+direction is known: `code-violates-lens` at `pricing.py:7`, so the code must catch up.
 
 **Why:** agents only know what's in the repository. Tests are checked but only capture
 executable intent. Docs capture intent but rot. Lenses are the checked middle ground.
