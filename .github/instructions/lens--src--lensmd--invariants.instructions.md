@@ -69,8 +69,16 @@ lensmd is the thing that enforces lenses, so it gets one too.
   sparse, parentless snapshot commit at `refs/lensmd/cache/<branch>` on the
   remote. Fetched copies live under `refs/lensmd/origin/`, and unpushed local
   writes under `refs/lensmd/local/`.
-- Reads fall back per file: local writes for the branch, then the branch's
-  remote cache, then the base branch's cache.
+- Reads fall back per file: the branch's cache, then the base branch's. Within
+  a branch, local writes are preferred over fetched ones unless the fetched copy
+  is provably newer (computed at a descendant commit, per its banner). Pushes
+  never replace a provably newer server copy.
+- Caches are keyed by the remote branch name (the upstream of the local
+  branch), except that a branch tracking the base branch under a different
+  local name is keyed by its local name, so unmerged work is never written to
+  the base branch's cache.
+- Inside a snapshot, files are stored under `files/` (GitHub rejects
+  workflow-token pushes of trees with `.github/workflows/*` at the root).
 - Fetching never modifies `refs/lensmd/local/*`, so it can't discard unpushed
   writes.
 - Remote updates are compare-and-swap (`--force-with-lease`) with retries, and

@@ -324,6 +324,50 @@ def test_gc_drops_dead_branches_and_prunes_dead_lenses(remote_pair):
     assert remote_files(repo, "main") == {A: "a"}
 
 
+def test_current_branch_keys(remote_pair):
+    repo, _ = remote_pair
+    sh(repo, "git", "fetch", "-q", "origin")
+    sh(repo, "git", "branch", "-q", "--set-upstream-to=origin/main", "main")
+    assert lcache.current_branch(repo) == "main"                  # same-name tracking
+    sh(repo, "git", "switch", "-q", "-c", "wip", "--track", "origin/feature")
+    assert lcache.current_branch(repo) == "feature"               # wip tracks feature
+    sh(repo, "git", "switch", "-q", "-c", "topic", "--track", "origin/main")
+    assert lcache.current_branch(repo) == "topic"                 # never keyed as main
+    sh(repo, "git", "switch", "-q", "-c", "loose", "--no-track", "main")
+    assert lcache.current_branch(repo) == "loose"                 # no upstream
+
+
+def banner(commit, body):
+    return f"<!-- lensmd cache for pkg/api.lens.md @ {commit[:12]}: x -->\n\n{body}\n"
+
+
+def test_newest_cache_wins_both_ways(remote_pair):
+    repo, other = remote_pair
+    old = git.run(repo, "rev-parse", "HEAD").strip()
+    (repo / "pkg/api.py").write_text("x = 9\n")
+    sh(repo, "git", "commit", "-qam", "newer")
+    sh(repo, "git", "push", "-q", "origin", "main:feature")
+    new = git.run(repo, "rev-parse", "HEAD").strip()
+
+    # older local write vs newer CI cache: CI's wins on read, and push doesn't regress it
+    lcache.write_local(repo, "feature", {A: banner(old, "local-old")})
+    lcache.push_files(other, "origin", "feature", {A: banner(new, "ci-new")})
+    lcache.fetch(repo)
+    text, src = lcache.lookup(repo, A, "feature", "main")
+    assert "ci-new" in text and src == "refs/lensmd/origin/feature"
+    lcache.push_local(repo, "origin", "feature")
+    assert "ci-new" in remote_files(repo, "feature")[A]
+
+    # newer local write vs older CI cache: local wins on read and on push
+    # (`other` has never fetched `new`, so it cannot prove ci-new is newer and overwrites it)
+    lcache.push_files(other, "origin", "feature", {A: banner(old, "ci-old")})
+    lcache.write_local(repo, "feature", {A: banner(new, "local-new")})
+    lcache.fetch(repo)
+    assert "local-new" in lcache.lookup(repo, A, "feature", "main")[0]
+    lcache.push_local(repo, "origin", "feature")
+    assert "local-new" in remote_files(repo, "feature")[A]
+
+
 def test_snapshot_never_stores_paths_under_dot_github_at_root(repo):
     # GitHub rejects app-token pushes of trees with .github/workflows/* files.
     sha = lcache.make_snapshot(repo, {".github/workflows/.lenses/ci.cache.md": "x"}, "m")

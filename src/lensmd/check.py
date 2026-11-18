@@ -214,9 +214,7 @@ def render_cache(lens: Lens, body: str, commit: str) -> str:
     return CACHE_BANNER.format(lens=lens.path, commit=commit[:12]) + strip_banner(body.strip()) + "\n"
 
 
-def banner_commit(text: str) -> str | None:
-    m = re.match(r"<!-- lensmd cache for \S+ @ ([0-9a-f]+):", text)
-    return m.group(1) if m else None
+from .cache import banner_commit  # noqa: E402  (single definition of the banner format)
 
 
 def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],

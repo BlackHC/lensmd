@@ -22,6 +22,10 @@ def run(root: Path, *args: str, check: bool = True, input: str | None = None,
     return proc.stdout
 
 
+def run_ok(root: Path, *args: str) -> bool:
+    return subprocess.run(["git", *args], cwd=root, capture_output=True).returncode == 0
+
+
 def repo_root(start: Path) -> Path:
     return Path(run(start, "rev-parse", "--show-toplevel").strip())
 

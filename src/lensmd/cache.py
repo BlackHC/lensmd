@@ -51,12 +51,14 @@ def current_branch(root: Path) -> str | None:
         return os.environ.get("GITHUB_HEAD_REF") or os.environ.get("GITHUB_REF_NAME") or None
     # Prefer the upstream branch name: caches are keyed by the *remote* branch,
     # which is what CI sees (a local `wip` tracking `origin/feature` is `feature`).
+    local = git.run(root, "symbolic-ref", "--short", "-q", "HEAD", check=False).strip() or None
     up = git.run(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}",
                  check=False).strip()
-    if "/" in up:
-        return up.split("/", 1)[1]
-    out = git.run(root, "symbolic-ref", "--short", "-q", "HEAD", check=False).strip()
-    return out or None
+    upstream = up.split("/", 1)[1] if "/" in up else None
+    # A feature branch created from origin/main tracks main; never key it as main.
+    if upstream and local and upstream != local and upstream == base_branch(root):
+        return local
+    return upstream or local
 
 
 def base_branch(root: Path, remote: str = "origin") -> str:
@@ -111,21 +113,54 @@ def make_snapshot(root: Path, files: dict[str, str], message: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# Freshness: newest wins, judged by the commit each cache was computed at
+# --------------------------------------------------------------------------- #
+
+BANNER_RE = re.compile(r"<!-- lensmd cache for \S+ @ ([0-9a-f]{7,40}):")
+
+
+def banner_commit(text: str | None) -> str | None:
+    m = BANNER_RE.match(text or "")
+    return m.group(1) if m else None
+
+
+def strictly_older(root: Path, text: str | None, than: str | None) -> bool:
+    """True only if ``text`` was provably computed at an ancestor of ``than``'s
+    commit. Unknown or diverged history is never "older" (callers keep their
+    preferred copy)."""
+    a, b = banner_commit(text), banner_commit(than)
+    if not a or not b:
+        return False
+    ra = git.run(root, "rev-parse", "-q", "--verify", a + "^{commit}", check=False).strip()
+    rb = git.run(root, "rev-parse", "-q", "--verify", b + "^{commit}", check=False).strip()
+    if not ra or not rb or ra == rb:
+        return False
+    return git.run_ok(root, "merge-base", "--is-ancestor", ra, rb)
+
+
+def _prefer(root: Path, first: tuple[str, str] | None, second: tuple[str, str] | None):
+    """``first`` wins unless ``second`` is strictly newer."""
+    if first and second and strictly_older(root, first[0], second[0]):
+        return second
+    return first or second
+
+
+# --------------------------------------------------------------------------- #
 # Reading (what an agent sees)
 # --------------------------------------------------------------------------- #
 
 
 def lookup(root: Path, path: str, branch: str | None, base: str) -> tuple[str, str] | None:
-    """Return (text, source ref) for one cache file, most specific source first."""
-    candidates = []
-    if branch:
-        candidates += [LOCAL_NS + branch, ORIGIN_NS + branch]
-    if base != branch:
-        candidates += [LOCAL_NS + base, ORIGIN_NS + base]
-    for ref in candidates:
+    """Return (text, source ref) for one cache file: the branch's cache (local
+    writes vs. fetched, newest wins), else the base branch's (same rule)."""
+    def get(ref):
         text = read_file(root, ref, path)
-        if text is not None:
-            return text, ref
+        return (text, ref) if text is not None else None
+
+    for b in ([branch] if branch else []) + ([base] if base != branch else []):
+        hit = _prefer(root, get(LOCAL_NS + b), get(ORIGIN_NS + b))
+        if hit:
+            return hit
     return None
 
 
@@ -228,12 +263,17 @@ def _push(root: Path, remote: str, lease: str, refspec: str) -> bool:
 
 
 def push_files(root: Path, remote: str, branch: str, files: dict[str, str]) -> str:
-    """Overlay ``files`` onto the server snapshot for ``branch`` (ours wins)."""
+    """Overlay ``files`` onto the server snapshot for ``branch``. Ours wins,
+    except where the server's copy is provably newer (never regress)."""
     for p in files:
         if not valid_cache_path(p):
             raise CacheError(f"refusing to push {p!r}")
-    return update_remote(root, remote, branch, lambda cur: {**cur, **files},
-                         f"lensmd cache for {branch}")
+
+    def apply(cur):
+        keep = {k: v for k, v in files.items() if not strictly_older(root, v, cur.get(k))}
+        return {**cur, **keep}
+
+    return update_remote(root, remote, branch, apply, f"lensmd cache for {branch}")
 
 
 def push_local(root: Path, remote: str, branch: str) -> str:
