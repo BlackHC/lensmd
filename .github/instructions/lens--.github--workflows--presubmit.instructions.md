@@ -24,8 +24,10 @@ scope: ["*.yml"]
   `ANTHROPIC_API_KEY` nor `CLAUDE_CODE_OAUTH_TOKEN` is configured, instead of
   passing silently.
 - The agent check only runs for lenses affected by the PR's base...head diff.
-- The agent job runs the `lens` tool from the PR's base commit, not from the PR
-  branch, so PR code never executes in a job that holds agent credentials. The
-  only exception is a bootstrap PR whose base has no lens tool, which logs a
-  warning.
+- Trust model: anyone who can push a branch to this repository is trusted (on
+  `pull_request` they control this workflow file anyway), and fork PRs never
+  receive secrets, so they get no agent check. Within that model, defence in
+  depth: the agent job runs the `lens` tool from the PR's base commit, not
+  from the PR branch, except on a bootstrap PR whose base has no lens tool,
+  which logs a warning.
 </lens>

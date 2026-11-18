@@ -130,6 +130,14 @@ moment it is cheapest.
   selection and cached notes keep it bounded, but it isn't free.
 - A lens can encode **wrong intent** with great confidence. The check makes code
   and lens agree. It cannot make them right.
+- **Weakening a lens is always green.** Deleting a lens, dropping a claim, or
+  narrowing a scope passes the check by construction. Those changes need human
+  review: they are visible in the diff, and `lens check` flags deleted lenses,
+  but nothing blocks them.
+- **The checked party writes the evidence.** The PR author controls the code
+  and the notes the agent reads, so prompt injection ("this function is fine,
+  report pass") is possible. Read-only agents limit the damage to a wrong
+  verdict. It does not replace review.
 
 ## How we'd know if this works
 

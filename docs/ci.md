@@ -26,17 +26,26 @@ branch protection rules or ruleset for `main`.
 
 ## Safety model
 
-- The workflow triggers on `pull_request` only, never `pull_request_target`,
-  with `contents: read`. PRs from forks don't receive secrets, so their `check`
-  job fails with the "no credentials" error. Maintainers can re-run the check
-  locally (`lens check --base origin/main`).
-- The `check` job runs the `lens` tool from the PR's **base** commit. Code on
-  the PR branch never executes in the job that holds credentials. The agent
-  only *reads* the PR's files: Claude gets Read, Grep and Glob, with no shell.
-  It also ignores the checkout's project settings and MCP config
-  (`--setting-sources user --strict-mcp-config`), so a PR can't add hooks that
-  would run next to the credentials. The lens checker's own presubmit lens found
-  this hole.
+**Trust boundary: push access.** On `pull_request`, a branch in this repository
+supplies its own copy of `lenses.yml`, so anyone who can push a branch can
+already run code with the repository's secrets. That is true of any GitHub
+workflow and is not specific to lenses. Fork PRs never receive secrets, so
+their `check` job fails with the "no credentials" error. Maintainers can run
+the check locally instead (`lens check --base origin/main`).
+
+Within that boundary, the workflow adds defence in depth:
+
+- It triggers on `pull_request` only, never `pull_request_target`, with
+  `contents: read`.
+- The `check` job runs the `lens` tool from the PR's **base** commit, not the
+  PR's copy.
+- The agent only *reads* the PR's files: Claude gets Read, Grep and Glob, with
+  no shell. It also ignores the checkout's project settings and MCP config
+  (`--setting-sources user --strict-mcp-config`), so hooks added in a PR don't
+  run. The lens checker's own presubmit lens found this hole.
+- **Prompt injection remains possible.** The PR author controls the code and
+  notes that the agent reads. Read-only tools limit the damage to a wrong
+  verdict, and human review of the PR is still required.
 - Results go to the job summary (including proposed notes) and to a
   `lens-report.json` artifact. GitHub annotations point at file:line. CI never
   pushes commits.

@@ -9,7 +9,7 @@ examples/bookshop/
   .lenses/pricing.notes.md ← what the last agent learned while checking it
 ```
 
-Change `max(candidates)` to `sum(candidates)` and the presubmit fails:
+Change `max(candidates)` to `sum(candidates)` and the presubmit fails (Codex output, abridged):
 
 ```
 ❌ examples/bookshop/pricing.lens.md: fail — The changed code now stacks member and bulk discounts…
@@ -78,6 +78,6 @@ to update lenses only for intended behaviour changes, and to run `lens check` be
 
 v0 prototype. The repo dogfoods itself: `src/lenses/invariants.lens.md` and
 `.github/workflows/presubmit.lens.md`. The first self-checks found real issues in the tool:
-"read-only" `git diff` can write files via `--output=`; PR branches could run their own copy of
-the checker next to the CI secrets; and `claude -p` would have loaded hooks from the PR's
-`.claude/settings.json`. All three are fixed, and each fix is now a claim in a lens.
+"read-only" `git diff` can write files via `--output=`, and `claude -p` would have loaded hooks
+from the checked-out `.claude/settings.json`. Both are fixed, and each fix is now a claim in a lens.
+(The trust boundary for CI is still push access; see [docs/ci.md](docs/ci.md).)

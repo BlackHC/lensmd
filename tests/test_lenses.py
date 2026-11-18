@@ -187,6 +187,12 @@ def test_prompt_contains_lens_notes_and_diff(repo):
     assert "NOTE-MARKER" in p and "DIFF-MARKER" in p and "- claim" in p
 
 
+def test_check_reports_deleted_lens(repo, capsys):
+    sh(repo, "git", "rm", "-q", "pkg/api.lens.md")
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD", "--agent", "cmd:false"]) == 0
+    assert "pkg/api.lens.md: lens DELETED" in capsys.readouterr().out
+
+
 def test_check_with_fake_agent(repo, tmp_path_factory, capsys):
     fake = tmp_path_factory.mktemp("bin") / "fake.sh"
     fake.write_text('#!/bin/sh\ncat >/dev/null\necho \'{"verdict":"fail","summary":"s",'

@@ -187,6 +187,12 @@ def cmd_check(ctx: Ctx, args) -> int:
             print(f"error: {p}: {e}", file=sys.stderr)
         return 2
     targets, base, head = _targets(ctx, args)
+    if base:
+        for p in deleted_lenses(git.changes(ctx.root, base, head)):
+            # Removing a lens always "passes"; make it impossible to miss.
+            print(f"⚠️ {p}: lens DELETED in this change; its claims are no longer checked")
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                print(f"::warning title=lens deleted::{p} was deleted; its claims are no longer checked")
     if not targets:
         print("no lenses affected — nothing to check")
         _write_reports(args, [])
