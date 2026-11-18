@@ -99,8 +99,10 @@ Lens caches never live in any branch's history. They live in hidden git refs:
 | `refs/lensmd/origin/<branch>` (local) | fetched copies (`lensmd cache pull`, or plain `git fetch` after `lensmd cache setup`) |
 | `refs/lensmd/local/<branch>` (local) | your unpushed writes; fetching never touches them |
 
-Inside a snapshot, the cache for `billing/billing.lens.md` is at
-`billing/.lenses/billing.cache.md`.
+Inside a snapshot, the cache for `billing/billing.lens.md` is stored at
+`files/billing/.lenses/billing.cache.md`. The `files/` prefix is needed
+because GitHub refuses workflow-token pushes of any tree with
+`.github/workflows/*` at its root, even to non-branch refs.
 
 - **Reading** falls back per file: local writes for this branch, then the
   branch's remote cache, then the base branch's cache. A PR starts from its

@@ -27,6 +27,10 @@ LOCAL_NS = "refs/lensmd/local/"
 FETCH_REFSPEC = f"+{REMOTE_NS}*:{ORIGIN_NS}*"
 CACHE_PATH_RE = re.compile(r"^(?:[^/]+/)*\.lenses/[a-z0-9][a-z0-9._-]*\.cache\.md$")
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+# Inside a snapshot every file lives under this prefix. GitHub refuses app tokens
+# (incl. the Actions GITHUB_TOKEN) that push trees containing .github/workflows/*
+# at the root, even to non-branch refs, and lenses can live in that folder.
+STORE_PREFIX = "files/"
 
 
 class CacheError(Exception):
@@ -77,13 +81,14 @@ def snapshot_files(root: Path, ref_or_sha: str | None) -> dict[str, str]:
     if not ref_or_sha or not ref_sha(root, ref_or_sha):
         return {}
     names = git.run(root, "ls-tree", "-r", "-z", "--name-only", ref_or_sha).split("\0")
-    return {n: git.run(root, "cat-file", "-p", f"{ref_or_sha}:{n}") for n in names if n}
+    return {n[len(STORE_PREFIX):]: git.run(root, "cat-file", "-p", f"{ref_or_sha}:{n}")
+            for n in names if n.startswith(STORE_PREFIX)}
 
 
 def read_file(root: Path, ref: str, path: str) -> str | None:
     if not ref_sha(root, ref):
         return None
-    out = git.run(root, "cat-file", "-p", f"{ref}:{path}", check=False)
+    out = git.run(root, "cat-file", "-p", f"{ref}:{STORE_PREFIX}{path}", check=False)
     return out if out else None
 
 
@@ -97,7 +102,7 @@ def make_snapshot(root: Path, files: dict[str, str], message: str) -> str:
         git.run(root, "read-tree", EMPTY_TREE, env=env)
         for path, text in sorted(files.items()):
             blob = git.run(root, "hash-object", "-w", "--stdin", input=text).strip()
-            git.run(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=env)
+            git.run(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{STORE_PREFIX}{path}", env=env)
         tree = git.run(root, "write-tree", env=env).strip()
     # Fixed identity: snapshots are machine-made, and CI runners have no git identity.
     ident = {"GIT_AUTHOR_NAME": "lensmd", "GIT_AUTHOR_EMAIL": "lensmd@users.noreply.github.com",

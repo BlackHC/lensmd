@@ -324,6 +324,14 @@ def test_gc_drops_dead_branches_and_prunes_dead_lenses(remote_pair):
     assert remote_files(repo, "main") == {A: "a"}
 
 
+def test_snapshot_never_stores_paths_under_dot_github_at_root(repo):
+    # GitHub rejects app-token pushes of trees with .github/workflows/* files.
+    sha = lcache.make_snapshot(repo, {".github/workflows/.lenses/ci.cache.md": "x"}, "m")
+    names = git.run(repo, "ls-tree", "-r", "--name-only", sha).split()
+    assert names == ["files/.github/workflows/.lenses/ci.cache.md"]
+    assert lcache.snapshot_files(repo, sha) == {".github/workflows/.lenses/ci.cache.md": "x"}
+
+
 def test_bad_cache_paths_are_refused(repo, tmp_path):
     for bad in ["../x.cache.md", ".lenses/../../x.cache.md", "pkg/api.py", "pkg/.lenses/Bad.cache.md"]:
         with pytest.raises(lcache.CacheError):
