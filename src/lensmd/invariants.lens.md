@@ -48,13 +48,32 @@ lensmd is the thing that enforces lenses, so it gets one too.
   since that code may come from an untrusted PR; the Codex backend runs
   in the `read-only` sandbox. The generic `cmd:` backend is the caller's
   responsibility and is documented as unsandboxed.
-- `lensmd check` writes into the working tree only (a) lens caches, when
-  `--write-cache` is passed, and (b) the files named by `--report`/`--summary`.
-  Lens caches are written with a generated banner, and the banner is stripped
-  before a cache is shown to an agent. Its pass cache lives in the git
-  directory. `lensmd new` and `lensmd copilot` are
-  the only other commands that write files. `lens copilot` only removes files it
-  generated itself (recognised by its marker comment).
+- `lensmd check` writes into the working tree only the files named by
+  `--report`/`--summary`. Its pass cache lives in the git directory. `lensmd new`
+  and `lensmd copilot` are the only other commands that write working-tree
+  files. `lensmd copilot` only removes files it generated itself (recognised by
+  its marker comment).
+
+## Lens caches live in hidden git refs
+
+- Lens caches are never stored in any branch's tree. Each branch's cache is a
+  sparse, parentless snapshot commit at `refs/lensmd/cache/<branch>` on the
+  remote. Fetched copies live under `refs/lensmd/origin/`, and unpushed local
+  writes under `refs/lensmd/local/`.
+- Reads fall back per file: local writes for the branch, then the branch's
+  remote cache, then the base branch's cache.
+- Fetching never modifies `refs/lensmd/local/*`, so it can't discard unpushed
+  writes.
+- Remote updates are compare-and-swap (`--force-with-lease`) with retries, and
+  overlay files rather than replacing the snapshot, so concurrent writers never
+  lose each other's files.
+- Only paths matching `<folder>/.lenses/<name>.cache.md` (no `..`) are ever
+  stored. Publishing from a report also requires each path to match the lens it
+  claims to belong to.
+- `cache drop` refuses protected branches (the base, `main`, `master`) and
+  keeps the cache of a branch that still exists unless forced.
+- Caches are written with a generated banner recording the commit they were
+  computed at. The banner is stripped before a cache is shown to an agent.
 - Finding kinds stay neutral where the evidence is: a disagreement with an
   unchanged claim is `drift`, never attributed to one side; only a changed
   lens yields `code-violates-lens`.

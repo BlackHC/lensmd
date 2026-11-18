@@ -8,12 +8,12 @@ import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from . import __version__, git
+from . import __version__, cache as lcache, git
 from .check import (Affected, Result, affected_lenses, build_prompt, deleted_lenses, render_cache,
                     detect_agent, uncovered_changes, verify)
-from .core import (LENS_SUFFIX, Lens, LensError, find_lens_paths, fingerprint, load_lens,
+from .core import (CACHE_SUFFIX, LENS_SUFFIX, META_DIR, Lens, LensError, find_lens_paths, fingerprint, load_lens,
                    symlink_escapes)
 
 ICON = {"pass": "✅", "fail": "❌", "uncertain": "⚠️", "error": "💥", "cached": "♻️"}
@@ -50,6 +50,33 @@ class Ctx:
                 sys.exit(f"lens: no lens matches {n!r}")
             out += hits
         return out
+
+    @property
+    def branch(self) -> str | None:
+        return lcache.current_branch(self.root)
+
+    @property
+    def base(self) -> str:
+        return lcache.base_branch(self.root, self.remote)
+
+    remote = "origin"
+
+    def has_remote(self) -> bool:
+        return bool(git.run(self.root, "remote", check=False).split()) and \
+            self.remote in git.run(self.root, "remote").split()
+
+    def fetch_caches(self) -> None:
+        """Best effort: refresh remote caches without touching local writes."""
+        if not self.has_remote():
+            return
+        try:
+            lcache.fetch(self.root, self.remote, timeout=30)
+        except Exception as e:  # offline, no auth, ...: caches are only hints
+            print(f"note: could not fetch lens caches ({str(e).splitlines()[0][:120]})",
+                  file=sys.stderr)
+
+    def cache_for(self, lens: Lens):
+        return lcache.lookup(self.root, lens.cache_path, self.branch, self.base)
 
     def pass_cache_path(self) -> Path:
         return git.git_dir(self.root) / "lensmd-pass-cache.json"
@@ -177,7 +204,7 @@ def cmd_prompt(ctx: Ctx, args) -> int:
     for i, (lens, a) in enumerate(targets):
         if i:
             print("\n" + "=" * 80 + "\n")
-        print(build_prompt(ctx.root, a, lens, ctx.files, base, head))
+        print(build_prompt(ctx.root, a, lens, ctx.files, base, head, ctx.cache_for(lens)))
     return 0
 
 
@@ -215,12 +242,15 @@ def cmd_check(ctx: Ctx, args) -> int:
             continue
         todo.append((lens, a, fp))
 
+    if todo and not args.offline:
+        ctx.fetch_caches()
+    head_commit = git.run(ctx.root, "rev-parse", head or "HEAD").strip()
     print(f"checking {len(todo)} lens(es) with {agent}...", file=sys.stderr)
 
     def work(item):
         lens, a, fp = item
         t0 = time.time()
-        prompt = build_prompt(ctx.root, a, lens, ctx.files, base, head)
+        prompt = build_prompt(ctx.root, a, lens, ctx.files, base, head, ctx.cache_for(lens))
         r = verify(ctx.root, lens, prompt, agent, args.model, args.timeout)
         return lens, fp, r, time.time() - t0
 
@@ -233,11 +263,13 @@ def cmd_check(ctx: Ctx, args) -> int:
                                     "checked_at": int(time.time())}
             else:
                 cache.pop(lens.path, None)
-            if args.write_cache and r.cache.strip() and r.verdict in ("pass", "fail"):
-                out = ctx.root / lens.cache_path
-                out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_text(render_cache(lens, r.cache))
-                print(f"   cache written to {lens.cache_path}")
+            if r.cache.strip() and r.verdict in ("pass", "fail"):
+                r.cache = render_cache(lens, r.cache, head_commit)
+                r.cache_path = lens.cache_path
+                if args.write_cache and ctx.branch:
+                    lcache.write_local(ctx.root, ctx.branch, {lens.cache_path: r.cache})
+                    print(f"   cache updated in {lcache.LOCAL_NS}{ctx.branch} "
+                          "(publish: lensmd cache push)")
     ctx.save_pass_cache(cache)
     _write_reports(args, results)
 
@@ -360,6 +392,64 @@ def cmd_copilot(ctx: Ctx, args) -> int:
     return 0
 
 
+def _caches_from_report(path: str) -> dict[str, str]:
+    files = {}
+    for r in json.loads(Path(path).read_text()):
+        cp, text = r.get("cache_path") or "", r.get("cache") or ""
+        lens = r.get("lens") or ""
+        if not text.strip() or r.get("verdict") not in ("pass", "fail"):
+            continue
+        name = PurePosixPath(lens).name[: -len(LENS_SUFFIX)] if lens.endswith(LENS_SUFFIX) else ""
+        parent = str(PurePosixPath(lens).parent)
+        expected = ("" if parent == "." else parent + "/") + f"{META_DIR}/{name}{CACHE_SUFFIX}"
+        if not name or cp != expected or not lcache.valid_cache_path(cp):
+            print(f"skipping suspicious cache entry {cp!r} for {lens!r}", file=sys.stderr)
+            continue
+        files[cp] = text
+    return files
+
+
+def cmd_cache(ctx: Ctx, args) -> int:
+    c, root, remote = args.cache_cmd, ctx.root, ctx.remote
+    try:
+        if c == "show":
+            for l in ctx.select(args.lens):
+                hit = ctx.cache_for(l)
+                print(f"# {l.path}: " + (f"from {hit[1]}" if hit else "no cache"))
+                if hit:
+                    print(hit[0])
+        elif c == "pull":
+            lcache.fetch(root, remote)
+            print("fetched lens caches")
+        elif c == "setup":
+            changed = lcache.setup(root, remote)
+            print("added fetch refspec" if changed else "already set up")
+            lcache.fetch(root, remote)
+        elif c == "push":
+            branch = args.branch or ctx.branch
+            if not branch:
+                sys.exit("lensmd: no branch (detached HEAD?); pass --branch")
+            if args.from_report:
+                files = _caches_from_report(args.from_report)
+                result = lcache.push_files(root, remote, branch, files) if files else "nothing to push"
+            else:
+                result = lcache.push_local(root, remote, branch)
+            print(f"{branch}: {result}")
+        elif c == "merge":
+            print(f"{args.src} -> {args.dst}: {lcache.merge(root, remote, args.src, args.dst)}")
+        elif c == "drop":
+            protected = {ctx.base, "main", "master"}
+            print(f"{args.branch}: {lcache.drop(root, remote, args.branch, protected, args.force)}")
+        elif c == "gc":
+            live = {l.cache_path for l in ctx.lenses}
+            for line in lcache.gc(root, remote, ctx.base, live, args.dry_run) or ["nothing to do"]:
+                print(line)
+    except lcache.CacheError as e:
+        print(f"lensmd: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 LENS_TEMPLATE = """\
 ---
 scope: ["*"]          # files directly in this folder; use "**" for all subfolders
@@ -435,8 +525,9 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("-j", "--jobs", type=int, default=4)
             p.add_argument("--timeout", type=int, default=900, help="seconds per lens")
             p.add_argument("--force", action="store_true", help="ignore the local pass cache")
-            p.add_argument("--write-cache", action="store_true",
-                           help="write the agent's refreshed cache to .lenses/<name>.cache.md")
+            p.add_argument("--no-write-cache", dest="write_cache", action="store_false",
+                           help="don't record the agent's refreshed cache in the local cache ref")
+            p.add_argument("--offline", action="store_true", help="don't fetch remote lens caches")
             p.add_argument("--report", help="write JSON results here")
             p.add_argument("--summary", help="append a Markdown summary here (default: $GITHUB_STEP_SUMMARY)")
             p.add_argument("-v", "--verbose", action="store_true")
@@ -449,6 +540,25 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("copilot", help="generate .github/instructions/ from lenses for GitHub Copilot")
     p.add_argument("--check", action="store_true", help="fail if generated files are out of date")
     p.set_defaults(fn=cmd_copilot)
+
+    p = sub.add_parser("cache", help="per-branch lens caches (hidden git refs)")
+    csub = p.add_subparsers(dest="cache_cmd", required=True)
+    c = csub.add_parser("show", help="print the cache an agent would see for a lens")
+    c.add_argument("lens", nargs="*")
+    c = csub.add_parser("pull", help="fetch remote caches (never discards local writes)")
+    c = csub.add_parser("setup", help="make plain `git fetch` also fetch lens caches")
+    c = csub.add_parser("push", help="publish local cache writes for this branch")
+    c.add_argument("--branch", help="default: current branch")
+    c.add_argument("--from-report", metavar="JSON", help="publish caches from a `check --report` file (CI)")
+    c = csub.add_parser("merge", help="copy a merged branch's caches over its base's (CI)")
+    c.add_argument("--from", dest="src", required=True)
+    c.add_argument("--into", dest="dst", required=True)
+    c = csub.add_parser("drop", help="delete a branch's cache (refused while the branch exists)")
+    c.add_argument("branch")
+    c.add_argument("--force", action="store_true")
+    c = csub.add_parser("gc", help="drop caches of deleted branches; prune caches of deleted lenses")
+    c.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_cache)
 
     p = sub.add_parser("new", help="scaffold a new lens file")
     p.add_argument("path", help="e.g. src/billing/invariants (suffix added)")

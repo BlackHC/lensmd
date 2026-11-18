@@ -6,6 +6,12 @@
 |-----|---------|--------------|
 | `lint` | none | unit tests, `lensmd lint`, `lensmd copilot --check`, `lensmd affected` |
 | `check` | agent credentials | `lensmd check --base <base.sha> --head <head.sha>` with Claude Code, only for the affected lenses |
+| `cache` | none; `contents: write` | publishes the refreshed lens caches to `refs/lensmd/cache/<PR branch>`. Same-repo PRs only, non-fatal, **not** a required check |
+
+`.github/workflows/lensmd-cache.yml` runs the cache lifecycle (no secrets, no agent):
+- a merged PR's caches are copied over the base's
+- a branch's cache is dropped once the branch is gone
+- a weekly `lensmd cache gc` cleans up
 
 ## Enable the agent check
 
@@ -48,7 +54,8 @@ Within that boundary, the workflow adds defence in depth:
   verdict, and human review of the PR is still required.
 - Results go to the job summary (including the proposed lens cache) and to a
   `lens-report.json` artifact. GitHub annotations point at file:line. CI never
-  pushes commits.
+  pushes commits to branches. The only writes are lens-cache refs
+  (`refs/lensmd/cache/*`), made from jobs without secrets.
 
 ## Local equivalent
 

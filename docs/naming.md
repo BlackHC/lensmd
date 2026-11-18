@@ -72,8 +72,8 @@ Mitigation:
   is **covered** or **uncovered**, and **lens coverage** works like test
   coverage. (Not "lensed", which sounds like gravitational lensing.)
 - **lens check**: an agent verifying a lens against code.
-- **lens cache**: `.lenses/<name>.cache.md`, agent-generated hints (a claim →
-  code map and shortcuts). It has a generated banner and is never a source of
+- **lens cache**: agent-generated hints for one lens (a claim → code map and
+  shortcuts), kept per branch in hidden git refs. It is never a source of
   claims.
 - **Finding kinds:**
   - `code-violates-lens`: the lens was changed, so the direction is known and

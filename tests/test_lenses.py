@@ -5,10 +5,19 @@ from pathlib import Path
 
 import pytest
 
+from lensmd import cache as lcache
 from lensmd import cli, git
 from lensmd.check import affected_lenses, build_prompt, extract_json, to_result
 from lensmd.core import (LensError, glob_to_regex, parse_frontmatter, parse_lens,
                          symlink_escapes, validate_pattern)
+
+
+@pytest.fixture(autouse=True)
+def no_ci_env(monkeypatch):
+    """Tests build their own repos; don't let a CI runner's branch env leak in."""
+    for var in ("GITHUB_ACTIONS", "GITHUB_HEAD_REF", "GITHUB_BASE_REF", "GITHUB_REF_NAME",
+                "GITHUB_STEP_SUMMARY", "LENS_AGENT"):
+        monkeypatch.delenv(var, raising=False)
 
 # --------------------------------------------------------------------------- #
 # Frontmatter and patterns
@@ -179,11 +188,10 @@ def test_symlink_escape_detected(repo):
 
 
 def test_prompt_contains_lens_cache_and_diff(repo):
-    (repo / "pkg/.lenses").mkdir()
-    (repo / "pkg/.lenses/api.cache.md").write_text("NOTE-MARKER\n")
     (repo / "pkg/api.py").write_text("x = 'DIFF-MARKER'\n")
     [a] = affected(repo)
-    p = build_prompt(repo, a, a.lens, git.list_files(repo), "HEAD", None)
+    p = build_prompt(repo, a, a.lens, git.list_files(repo), "HEAD", None,
+                     ("NOTE-MARKER\n", "refs/lensmd/local/main"))
     assert "NOTE-MARKER" in p and "DIFF-MARKER" in p and "- claim" in p
 
 
@@ -202,12 +210,128 @@ def test_check_with_fake_agent(repo, tmp_path_factory, capsys):
     (repo / "pkg/api.py").write_text("x = 3\n")
     report = tmp_path_factory.mktemp("out") / "r.json"
     rc = cli.main(["-C", str(repo), "check", "--agent", f"cmd:{fake}", "--report", str(report),
-                   "--summary", os.devnull, "--write-cache"])
+                   "--summary", os.devnull])
     assert rc == 1
-    assert json.loads(report.read_text())[0]["verdict"] == "fail"
-    cache = (repo / "pkg/.lenses/api.cache.md").read_text()
-    assert cache.startswith("<!-- lensmd cache for pkg/api.lens.md") and cache.endswith("n\n")
+    [r] = json.loads(report.read_text())
+    assert r["verdict"] == "fail" and r["cache_path"] == "pkg/.lenses/api.cache.md"
+    # the cache went into the local ref, never into the working tree
+    assert not (repo / "pkg/.lenses").exists()
+    text, source = lcache.lookup(repo, "pkg/.lenses/api.cache.md", "main", "main")
+    assert source == "refs/lensmd/local/main"
+    assert text.startswith("<!-- lensmd cache for pkg/api.lens.md @ ") and text.endswith("n\n")
     # the banner is stripped before the cache is shown to the next agent
     [a] = affected(repo)
-    p = build_prompt(repo, a, a.lens, git.list_files(repo), "HEAD", None)
-    assert "<cache path=\"pkg/.lenses/api.cache.md\">\nn\n" in p and "lensmd cache for" not in p
+    p = build_prompt(repo, a, a.lens, git.list_files(repo), "HEAD", None, (text, source))
+    assert 'source="refs/lensmd/local/main"' in p and "\nn\n</cache>" in p
+    assert "lensmd cache for" not in p
+
+
+# --------------------------------------------------------------------------- #
+# Per-branch caches against a bare "GitHub" remote
+# --------------------------------------------------------------------------- #
+
+A = "pkg/.lenses/api.cache.md"
+B = "pkg/.lenses/other.cache.md"
+
+
+@pytest.fixture
+def remote_pair(repo, tmp_path_factory):
+    """`repo` with a bare origin, plus a second clone (another machine / CI)."""
+    bare = tmp_path_factory.mktemp("remote") / "origin.git"
+    sh(repo, "git", "init", "-q", "--bare", str(bare))
+    sh(repo, "git", "remote", "add", "origin", str(bare))
+    sh(repo, "git", "push", "-q", "origin", "main")
+    sh(repo, "git", "push", "-q", "origin", "main:feature")
+    other = tmp_path_factory.mktemp("clone") / "other"
+    sh(tmp_path_factory.getbasetemp(), "git", "clone", "-q", str(bare), str(other))
+    return repo, other
+
+
+def remote_files(root, branch):
+    sha = lcache.remote_sha(root, "origin", branch)
+    lcache.fetch(root)
+    return lcache.snapshot_files(root, sha)
+
+
+def test_cache_create_overlay_and_branch_isolation(remote_pair):
+    repo, other = remote_pair
+    assert lcache.push_files(repo, "origin", "main", {A: "main-a"}) == "updated"
+    assert lcache.push_files(other, "origin", "main", {B: "main-b"}) == "updated"  # overlay
+    assert remote_files(repo, "main") == {A: "main-a", B: "main-b"}
+    assert lcache.push_files(repo, "origin", "main", {A: "main-a"}) == "unchanged"
+    # a feature branch writes sparsely and never touches main's cache
+    lcache.push_files(repo, "origin", "feature", {A: "feat-a"})
+    lcache.fetch(other)
+    assert lcache.lookup(other, A, "feature", "main") == ("feat-a", "refs/lensmd/origin/feature")
+    assert lcache.lookup(other, B, "feature", "main") == ("main-b", "refs/lensmd/origin/main")
+    assert lcache.lookup(other, A, "main", "main") == ("main-a", "refs/lensmd/origin/main")
+
+
+def test_cache_lost_race_retries(remote_pair, monkeypatch):
+    repo, other = remote_pair
+    lcache.push_files(repo, "origin", "main", {A: "v1"})
+    real = lcache.remote_sha
+    calls = {"n": 0}
+
+    def racing_remote_sha(root, remote, branch):
+        sha = real(root, remote, branch)
+        if calls["n"] == 0:  # someone else writes right after we read
+            calls["n"] += 1
+            lcache.push_files(other, "origin", "main", {B: "theirs"})
+        return sha
+
+    monkeypatch.setattr(lcache, "remote_sha", racing_remote_sha)
+    assert lcache.push_files(repo, "origin", "main", {A: "v2"}) == "updated"
+    monkeypatch.setattr(lcache, "remote_sha", real)
+    assert remote_files(repo, "main") == {A: "v2", B: "theirs"}  # neither write lost
+
+
+def test_pull_never_discards_local_writes(remote_pair):
+    repo, other = remote_pair
+    lcache.write_local(repo, "feature", {A: "local"})
+    lcache.push_files(other, "origin", "feature", {A: "remote"})
+    lcache.fetch(repo)
+    assert lcache.lookup(repo, A, "feature", "main") == ("local", "refs/lensmd/local/feature")
+    assert lcache.push_local(repo, "origin", "feature") == "updated"  # local wins, then cleared
+    assert lcache.ref_sha(repo, "refs/lensmd/local/feature") is None
+    assert remote_files(repo, "feature") == {A: "local"}
+
+
+def test_merge_pr_cache_wins_and_drop_guard(remote_pair):
+    repo, other = remote_pair
+    lcache.push_files(repo, "origin", "main", {A: "main-a", B: "main-b"})
+    lcache.push_files(repo, "origin", "feature", {A: "feat-a"})
+    assert lcache.merge(repo, "origin", "feature", "main") == "updated"
+    assert remote_files(repo, "main") == {A: "feat-a", B: "main-b"}
+    # the branch still exists: its cache is kept; protected branches are never dropped
+    assert lcache.drop(repo, "origin", "feature", {"main"}).startswith("kept")
+    with pytest.raises(lcache.CacheError):
+        lcache.drop(repo, "origin", "main", {"main"})
+    sh(repo, "git", "push", "-q", "origin", ":feature")
+    assert lcache.drop(repo, "origin", "feature", {"main"}) == "deleted"
+    assert lcache.remote_sha(repo, "origin", "feature") is None
+
+
+def test_gc_drops_dead_branches_and_prunes_dead_lenses(remote_pair):
+    repo, _ = remote_pair
+    lcache.push_files(repo, "origin", "main", {A: "a", B: "orphan"})
+    lcache.push_files(repo, "origin", "gone", {A: "x"})  # no such branch
+    lcache.push_files(repo, "origin", "feature", {A: "y"})
+    actions = lcache.gc(repo, "origin", "main", {A})
+    assert "drop cache of deleted branch gone" in actions
+    assert f"prune main: {B} (lens no longer exists)" in actions
+    assert set(lcache.remote_cache_branches(repo, "origin")) == {"main", "feature"}
+    assert remote_files(repo, "main") == {A: "a"}
+
+
+def test_bad_cache_paths_are_refused(repo, tmp_path):
+    for bad in ["../x.cache.md", ".lenses/../../x.cache.md", "pkg/api.py", "pkg/.lenses/Bad.cache.md"]:
+        with pytest.raises(lcache.CacheError):
+            lcache.make_snapshot(repo, {bad: "x"}, "m")
+    report = tmp_path / "r.json"
+    report.write_text(json.dumps([
+        {"lens": "pkg/api.lens.md", "verdict": "pass", "cache": "ok", "cache_path": A},
+        {"lens": "pkg/api.lens.md", "verdict": "pass", "cache": "evil", "cache_path": "pkg/.lenses/x.cache.md"},
+        {"lens": "pkg/api.lens.md", "verdict": "error", "cache": "nope", "cache_path": A},
+    ]))
+    assert cli._caches_from_report(str(report)) == {A: "ok"}

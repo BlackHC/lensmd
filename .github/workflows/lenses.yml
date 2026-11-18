@@ -87,3 +87,48 @@ jobs:
           name: lens-report
           path: lens-report.json
           if-no-files-found: ignore
+
+  # Publish the agents' refreshed lens caches to refs/lensmd/cache/<PR branch>.
+  # No secrets; the only job with write access; never a required check; non-fatal.
+  # Same-repo PRs only (a fork's branch could be called "main").
+  cache:
+    needs: check
+    if: >-
+      always() && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.check.result != 'skipped'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      contents: write
+    env:
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+    steps:
+      # Only refs are written, so any checkout works; use the trusted base.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+      - name: Bootstrap check
+        id: tool
+        run: |
+          if grep -qs '^name = "lensmd"' pyproject.toml; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=lensmd::Base commit has no lens tool (bootstrap PR); using the PR's own copy."
+            echo "dir=.lens-tool" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.tool.outputs.dir == '.lens-tool'
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .lens-tool
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: lens-report
+      - uses: astral-sh/setup-uv@v6
+      - name: Publish lens caches
+        run: |
+          uv run --project "${{ steps.tool.outputs.dir }}" lensmd cache push \
+            --branch "$HEAD_REF" --from-report lens-report.json
+          git ls-remote origin 'refs/lensmd/*'

@@ -199,8 +199,8 @@ No diff: audit the whole lens. Verify every claim against all in-scope code."""
 
 
 CACHE_BANNER = (
-    "<!-- lensmd cache for {lens}: agent-generated hints, rewritten by "
-    "`lensmd check --write-cache`. Not a source of claims; edit the lens instead. -->\n\n"
+    "<!-- lensmd cache for {lens} @ {commit}: agent-generated hints, rewritten by "
+    "`lensmd check`. Not a source of claims; edit the lens instead. -->\n\n"
 )
 
 
@@ -210,12 +210,19 @@ def strip_banner(text: str) -> str:
     return text
 
 
-def render_cache(lens: Lens, body: str) -> str:
-    return CACHE_BANNER.format(lens=lens.path) + strip_banner(body.strip()) + "\n"
+def render_cache(lens: Lens, body: str, commit: str) -> str:
+    return CACHE_BANNER.format(lens=lens.path, commit=commit[:12]) + strip_banner(body.strip()) + "\n"
+
+
+def banner_commit(text: str) -> str | None:
+    m = re.match(r"<!-- lensmd cache for \S+ @ ([0-9a-f]+):", text)
+    return m.group(1) if m else None
 
 
 def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
-                 base: str | None, head: str | None) -> str:
+                 base: str | None, head: str | None,
+                 cache: tuple[str, str] | None = None) -> str:
+    """``cache`` is (text, source) from cache.lookup(), or None."""
     scoped = lens.scope_files(files)
     if a is None:
         reasons, instructions = "Full audit requested.", INSTR_FULL
@@ -235,10 +242,11 @@ def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
             diff = diff[:MAX_DIFF_CHARS] + "\n... [diff truncated; read the files for the rest]"
             diff_desc += ", truncated"
 
-    cache_file = root / lens.cache_path
-    if cache_file.is_file():
-        text = strip_banner(cache_file.read_text())
-        cache_block = f"\n<cache path=\"{lens.cache_path}\">\n{text}\n</cache>"
+    if cache:
+        text, source = cache
+        at = banner_commit(text) or "unknown"
+        cache_block = (f"\n<cache source=\"{source}\" computed-at-commit=\"{at}\">\n"
+                       f"{strip_banner(text).rstrip()}\n</cache>")
     else:
         cache_block = "\n(no cache yet)"
 
@@ -275,6 +283,7 @@ class Result:
     summary: str
     findings: list = field(default_factory=list)
     cache: str = ""
+    cache_path: str = ""
     raw: str = ""
 
     def to_json(self) -> dict:

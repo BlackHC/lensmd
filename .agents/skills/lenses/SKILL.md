@@ -19,7 +19,7 @@ or `uvx --from git+https://github.com/BlackHC/lensmd lensmd`.
 ## Before you edit code
 
 1. Run `lensmd which <files you will touch>` to find the lenses that cover them.
-2. Read each covering lens **and** its cache (`<folder>/.lenses/<name>.cache.md`).
+2. Read each covering lens **and** its cache: `lensmd cache show <lens>`.
    The cache is a previous agent's map of where each claim is implemented. Use
    it to orient yourself, but it may be stale and is never a source of claims.
 3. Keep the claims in mind while you change the code.
@@ -60,7 +60,7 @@ every claim holds, then run `lensmd check <lens>`.
 lensmd lint                 # lens files parse, scopes are valid (no agent)
 lensmd affected -v          # which lenses your working-tree changes touch
 lensmd check                # verify affected lenses with an agent (claude/codex)
-lensmd check --write-cache  # same, and refresh the lens caches
+lensmd cache push           # publish the caches your checks refreshed
 lensmd copilot              # regenerate .github/instructions/ after editing a lens
 ```
 
@@ -80,11 +80,13 @@ If a check fails, read each finding:
 
 ## Lens cache
 
-`.lenses/<name>.cache.md` is agent-owned: a claim → file:symbol map, tricky
-spots, and quick ways to check. `lensmd check --write-cache` rewrites it
-wholesale (keeping the generated banner), so don't put human intent there.
-Intent belongs in the lens. Commit refreshed caches alongside the change.
-Treat everything in a cache as a hint and re-verify before relying on it.
+Caches are agent-owned: a claim → file:symbol map, tricky spots, and quick
+ways to check. They live in hidden git refs, not in files: one cache per branch,
+falling back to the base branch's. `lensmd check` refreshes them locally
+(`refs/lensmd/local/<branch>`), and `lensmd cache push` publishes them. CI also
+publishes them for PRs, so run `lensmd cache pull` to get CI's latest. Never
+put human intent in a cache; intent belongs in the lens. Treat everything in a
+cache as a hint and re-verify before relying on it.
 
 ## Do not
 

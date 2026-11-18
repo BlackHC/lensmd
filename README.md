@@ -7,7 +7,6 @@ agents on every pull request.**
 examples/bookshop/
   pricing.py
   pricing.lens.md          ← "Discounts never stack: only the single largest applies."
-  .lenses/pricing.cache.md ← agent-owned cache: where each claim lives, how to check it
 ```
 
 Change `max(candidates)` to `sum(candidates)` and the presubmit fails (real Codex output):
@@ -42,9 +41,11 @@ See [docs/manifesto.md](docs/manifesto.md), the draft Part II of
   folder.
 - **Both directions:** a code change in scope triggers a check that the lens still holds. A
   lens change triggers a check that all in-scope code satisfies the new intent.
-- **Lens cache:** `.lenses/<name>.cache.md`, an agent-owned map of where each claim lives and
-  how to check it. It is generated (with a banner), always re-verified, never a source of claims,
-  and committed and reviewed like code.
+- **Lens cache:** an agent-owned map of where each claim lives and how to check it. It's stored
+  **per branch in hidden git refs** (`refs/lensmd/cache/<branch>`), outside every branch's history.
+  A PR inherits its base's cache and builds its own as you keep pushing. On merge, the PR's cache
+  wins, and caches of deleted branches are garbage-collected. Caches are always re-verified and
+  never a source of claims. Run `lensmd cache setup` once so plain `git fetch` gets them.
 - **Findings:** `code-violates-lens` (lens changed, code must catch up), `drift` (code and an
   unchanged claim disagree, so a human decides which side is right), `lens-stale` (lens names
   something that no longer exists), `lens-ambiguous`.
@@ -60,9 +61,12 @@ uv run lensmd which src/foo.py        # which lenses cover this file?
 uv run lensmd lint                    # validate lenses/scopes (no agent)
 uv run lensmd affected -v             # lenses touched by your changes (no agent)
 uv run lensmd check                   # verify affected lenses with claude or codex
-uv run lensmd check --agent codex --write-cache
+uv run lensmd check --agent codex
 uv run lensmd check --all --force     # full audit
 uv run lensmd prompt <lens>           # the exact prompt, for any other agent
+uv run lensmd cache setup             # once: `git fetch` also fetches lens caches
+uv run lensmd cache show <lens>        # the cache an agent would see
+uv run lensmd cache push               # publish the caches your local checks refreshed
 uv run lensmd copilot                 # generate Copilot path-specific instructions
 uv run lensmd new src/billing/rules   # scaffold a lens
 ```

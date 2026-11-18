@@ -1,0 +1,54 @@
+name: lensmd-cache
+
+# Lifecycle of per-branch lens caches (refs/lensmd/cache/<branch>):
+#   PR merged  -> copy the branch's caches over the base's ("PR cache wins")
+#   PR closed  -> drop the branch's cache once the branch is gone
+#   weekly     -> drop caches of deleted branches, prune caches of deleted lenses
+# No secrets, no agent; only lens-cache refs are written.
+
+on:
+  pull_request:
+    types: [closed]
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lensmd-cache
+  cancel-in-progress: false
+
+jobs:
+  closed:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+      - uses: astral-sh/setup-uv@v6
+      - name: Merge caches into base
+        if: github.event.pull_request.merged
+        run: uv run lensmd cache merge --from "$HEAD_REF" --into "$BASE_REF"
+      - name: Drop branch cache (kept while the branch exists; gc catches it later)
+        run: uv run lensmd cache drop "$HEAD_REF"
+
+  gc:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run lensmd cache gc
+      - run: git ls-remote origin 'refs/lensmd/*'

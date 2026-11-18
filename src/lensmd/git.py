@@ -11,9 +11,11 @@ class GitError(Exception):
     pass
 
 
-def run(root: Path, *args: str, check: bool = True) -> str:
+def run(root: Path, *args: str, check: bool = True, input: str | None = None,
+        env: dict | None = None, timeout: float | None = None) -> str:
     proc = subprocess.run(
-        ["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8"
+        ["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8",
+        input=input, env=env, timeout=timeout,
     )
     if check and proc.returncode != 0:
         raise GitError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")

@@ -6,3 +6,5 @@ dist/
 lens-report.json
 .claude/worktrees/
 .claude/settings.local.json
+# lens caches live in refs/lensmd/*, never in the tree
+.lenses/

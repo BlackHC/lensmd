@@ -9,15 +9,12 @@ billing/
   handlers/refunds.py
   billing.lens.md              # the lens (committed, human-owned)
   security.lens.md             # a folder can have several lenses
-  .lenses/
-    billing.cache.md           # agent cache for billing.lens.md (committed, agent-owned)
-    security.cache.md
 ```
 
 - A lens is any file named `<name>.lens.md`. `<name>` matches
   `[a-z0-9][a-z0-9._-]*`.
-- The cache for a lens lives in `.lenses/<name>.cache.md` **in the same folder**, so
-  two folders can both have an `api.lens.md` without colliding.
+- Each lens has an agent-owned cache, stored outside the tree (see *Lens
+  cache* below).
 
 ## Frontmatter (optional)
 
@@ -92,18 +89,46 @@ The check fails closed. Unparseable output, an unknown verdict or malformed
 findings count as `error`. A `pass` that contains an `error` finding is
 downgraded to `fail`. Anything other than `pass` fails the check.
 
-## Lens cache (agent-owned)
+## Lens cache (agent-owned, per branch, outside the tree)
 
-- `.lenses/<name>.cache.md` is written by `lensmd check --write-cache`, starts
-  with a generated banner, and is rewritten wholesale on refresh. It belongs to
-  the agents; put human-authored intent in the lens.
-- It is **hints, not truth**. The check prompt strips the banner, presents the
-  cache as possibly stale, and tells the agent to re-verify. It is never a
-  source of claims. A stale cache costs time, not correctness.
-- Typical contents: where each claim is implemented (file:symbol), tricky spots,
-  and fast ways to check each claim.
-- It is committed and reviewed like code. CI does not write it: the job summary
-  shows the proposed cache, and `--write-cache` applies it locally.
+Lens caches never live in any branch's history. They live in hidden git refs:
+
+| Ref | What |
+|-----|------|
+| `refs/lensmd/cache/<branch>` (on GitHub) | one parentless snapshot commit per branch, holding only the cache files that branch wrote |
+| `refs/lensmd/origin/<branch>` (local) | fetched copies (`lensmd cache pull`, or plain `git fetch` after `lensmd cache setup`) |
+| `refs/lensmd/local/<branch>` (local) | your unpushed writes; fetching never touches them |
+
+Inside a snapshot, the cache for `billing/billing.lens.md` is at
+`billing/.lenses/billing.cache.md`.
+
+- **Reading** falls back per file: local writes for this branch, then the
+  branch's remote cache, then the base branch's cache. A PR starts from its
+  base's understanding, accumulates its own while you keep pushing, and never
+  fights other branches.
+- **Writing:**
+  - `lensmd check` records refreshed caches in `refs/lensmd/local/<branch>`.
+  - `lensmd cache push` publishes them.
+  - In CI, a separate job publishes the caches from the check report to
+    `refs/lensmd/cache/<PR branch>`. That job has no secrets and is non-fatal.
+  - Updates are compare-and-swap with retries, and overlay files: concurrent
+    writers never lose each other's files.
+- **Lifecycle** (`.github/workflows/lensmd-cache.yml`):
+  - When a PR merges, its cache files are copied over the base's ("PR cache
+    wins").
+  - Its ref is deleted once the branch is gone.
+  - A weekly `lensmd cache gc` drops caches of deleted branches and prunes
+    base entries whose lens no longer exists.
+  - Replaced snapshots become unreachable and are garbage-collected by git.
+- **Content:** each cache file starts with a banner naming its lens and the
+  commit it was computed at. The check prompt strips the banner, shows the
+  source and commit, presents the cache as possibly stale, and tells the agent
+  to re-verify. It is never a source of claims. A stale cache costs time, not
+  correctness.
+- **Not reviewed:** caches are hints, so they skip PR review on purpose. Intent
+  that should be reviewed belongs in the lens.
+- **Branch naming:** caches are keyed by the *remote* branch name (the
+  upstream of your local branch), which is what CI sees.
 
 ## Local pass cache
 
