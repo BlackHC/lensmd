@@ -217,9 +217,9 @@ def _push(root: Path, remote: str, lease: str, refspec: str) -> bool:
         git.run(root, "push", "-q", "--no-verify", lease, remote, refspec)
         return True
     except git.GitError as e:
-        if "stale info" in str(e) or "rejected" in str(e) or "fetch first" in str(e):
+        if "stale info" in str(e):  # lost a compare-and-swap race: retry
             return False
-        raise
+        raise CacheError(f"push to {refspec.split(':')[-1]} failed: {e}") from e
 
 
 def push_files(root: Path, remote: str, branch: str, files: dict[str, str]) -> str:
