@@ -99,7 +99,10 @@ def make_snapshot(root: Path, files: dict[str, str], message: str) -> str:
             blob = git.run(root, "hash-object", "-w", "--stdin", input=text).strip()
             git.run(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=env)
         tree = git.run(root, "write-tree", env=env).strip()
-    return git.run(root, "commit-tree", tree, "-m", message).strip()
+    # Fixed identity: snapshots are machine-made, and CI runners have no git identity.
+    ident = {"GIT_AUTHOR_NAME": "lensmd", "GIT_AUTHOR_EMAIL": "lensmd@users.noreply.github.com",
+             "GIT_COMMITTER_NAME": "lensmd", "GIT_COMMITTER_EMAIL": "lensmd@users.noreply.github.com"}
+    return git.run(root, "commit-tree", tree, "-m", message, env={**os.environ, **ident}).strip()
 
 
 # --------------------------------------------------------------------------- #
