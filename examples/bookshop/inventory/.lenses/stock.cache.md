@@ -1,6 +1,6 @@
 # stock.lens.md verification notes
 
-Scope: examples/bookshop/inventory/* — the only code file is stock.py (class `Stock`, exception `OutOfStock`). The `.lenses/stock.notes.md` file is a lens artifact, not code.
+Scope: examples/bookshop/inventory/* — the only code file is stock.py (class `Stock`, exception `OutOfStock`). The `.lenses/stock.cache.md` file is a lens artifact, not code.
 
 ## Claim map
 - **Non-negative; reserve raises OutOfStock and never clamps**

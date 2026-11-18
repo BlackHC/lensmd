@@ -58,7 +58,7 @@ def deleted_lenses(changes: list[git.Change]) -> list[str]:
     return [c.path for c in changes if c.status == "D" and c.path.endswith(LENS_SUFFIX)]
 
 
-def unlensed_changes(lenses: list[Lens], changes: list[git.Change]) -> list[str]:
+def uncovered_changes(lenses: list[Lens], changes: list[git.Change]) -> list[str]:
     """Changed code that no lens covers (informational)."""
     out = []
     for ch in changes:
@@ -76,7 +76,7 @@ def unlensed_changes(lenses: list[Lens], changes: list[git.Change]) -> list[str]
 VERDICT_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["verdict", "summary", "findings", "notes"],
+    "required": ["verdict", "summary", "findings", "cache"],
     "properties": {
         "verdict": {"type": "string", "enum": ["pass", "fail", "uncertain"]},
         "summary": {"type": "string"},
@@ -90,7 +90,7 @@ VERDICT_SCHEMA = {
                     "severity": {"type": "string", "enum": ["error", "warning"]},
                     "kind": {
                         "type": "string",
-                        "enum": ["code-violates-lens", "lens-outdated", "lens-ambiguous", "other"],
+                        "enum": ["code-violates-lens", "drift", "lens-stale", "lens-ambiguous", "other"],
                     },
                     "claim": {"type": "string"},
                     "file": {"type": ["string", "null"]},
@@ -100,7 +100,7 @@ VERDICT_SCHEMA = {
                 },
             },
         },
-        "notes": {"type": "string"},
+        "cache": {"type": "string"},
     },
 }
 
@@ -136,27 +136,35 @@ Only files inside the lens's own folder can ever be in scope.
 
 {instructions}
 
-Report:
-- `code-violates-lens` when code contradicts a claim. Quote the claim.
-- `lens-outdated` when the lens states something the code no longer does and
-  the code change looks intentional (the lens needs updating, not the code).
-- `lens-ambiguous` when a claim is too vague to check; suggest a sharper wording.
-Use severity `error` for contradictions and `warning` for ambiguity or risk.
+Finding kinds (quote the claim in each finding):
+- `code-violates-lens`: code contradicts a claim that THIS change added or
+  edited in the lens. The lens edit is the new intent; the code must catch up.
+- `drift`: code and an (unchanged) claim disagree about behaviour. You cannot
+  know whether the code is a bug or the rule changed on purpose, so do not
+  guess: in `suggestion`, give both resolutions (fix the code / update the
+  lens). A human decides.
+- `lens-stale`: the lens refers to something that no longer exists or was
+  renamed (a function, file, constant, config key). Purely referential.
+- `lens-ambiguous`: a claim is too vague to check; suggest a sharper wording.
+Use severity `error` for code-violates-lens, drift and lens-stale; `warning`
+for ambiguity or risk.
 Verdict: `pass` if no errors; `fail` if any error; `uncertain` only if you could
 not inspect what you needed. Point to file and line wherever you can.
 
 Claims that are out of the lens's scope, or about things you cannot check
 statically, are not failures; mention them in the summary at most.
 
-## Notes cache
+## Lens cache
 
-Below are notes a previous verification left for this lens. They are HINTS
-that may be stale: re-verify anything you rely on against the actual code.
-{notes_block}
+Below is the cache a previous verification left for this lens. It contains
+HINTS that may be stale: re-verify anything you rely on against the actual code.
+It is never a source of claims; only the lens is.
+{cache_block}
 
-In the `notes` field, return the full replacement notes (Markdown, under ~60
-lines): a map of where each claim is implemented (file:symbol), tricky spots,
-and how to check each claim quickly next time. Do not include the verdict.
+In the `cache` field, return the full replacement cache (Markdown, under ~60
+lines, without the generated banner): a map of where each claim is implemented
+(file:symbol), tricky spots, and how to check each claim quickly next time. No
+verdicts and no new claims.
 
 ## In-scope files ({n_scope})
 
@@ -176,17 +184,34 @@ Respond with ONLY a JSON object matching this schema, no prose around it:
 INSTR_LENS_CHANGED = """\
 The lens itself changed. Verify that ALL in-scope code satisfies the lens as it
 now reads, paying most attention to claims that were added or edited in the
-diff. If code no longer matches an edited claim, that is `code-violates-lens`:
-the lens change is the new intent and the code must catch up."""
+diff. If code no longer matches an added or edited claim, that is
+`code-violates-lens`. Disagreements with claims the diff did not touch are
+`drift`."""
 
 INSTR_CODE_CHANGED = """\
 In-scope code changed. Verify that (1) the changed code does not violate any
-claim in the lens, and (2) the lens does not now describe behaviour that the
-change removed or altered (`lens-outdated`). Unchanged in-scope code only needs
+claim in the lens (`drift`), and (2) the lens does not now refer to things the
+change removed or renamed (`lens-stale`). Unchanged in-scope code only needs
 to be read as far as the claims require."""
 
 INSTR_FULL = """\
 No diff: audit the whole lens. Verify every claim against all in-scope code."""
+
+
+CACHE_BANNER = (
+    "<!-- lensmd cache for {lens}: agent-generated hints, rewritten by "
+    "`lensmd check --write-cache`. Not a source of claims; edit the lens instead. -->\n\n"
+)
+
+
+def strip_banner(text: str) -> str:
+    if text.startswith("<!-- lensmd cache"):
+        text = text.split("-->", 1)[1].lstrip("\n")
+    return text
+
+
+def render_cache(lens: Lens, body: str) -> str:
+    return CACHE_BANNER.format(lens=lens.path) + strip_banner(body.strip()) + "\n"
 
 
 def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
@@ -210,11 +235,12 @@ def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
             diff = diff[:MAX_DIFF_CHARS] + "\n... [diff truncated; read the files for the rest]"
             diff_desc += ", truncated"
 
-    notes_file = root / lens.notes_path
-    if notes_file.is_file():
-        notes_block = f"\n<notes path=\"{lens.notes_path}\">\n{notes_file.read_text()}\n</notes>"
+    cache_file = root / lens.cache_path
+    if cache_file.is_file():
+        text = strip_banner(cache_file.read_text())
+        cache_block = f"\n<cache path=\"{lens.cache_path}\">\n{text}\n</cache>"
     else:
-        notes_block = "\n(no notes yet)"
+        cache_block = "\n(no cache yet)"
 
     listing = "\n".join(f"- {f}" for f in scoped[:MAX_SCOPE_LIST])
     if len(scoped) > MAX_SCOPE_LIST:
@@ -228,7 +254,7 @@ def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
         lens_text=lens.text.strip(),
         reasons=reasons,
         instructions=instructions,
-        notes_block=notes_block,
+        cache_block=cache_block,
         n_scope=len(scoped),
         scope_files=listing or "(none)",
         diff_desc=diff_desc,
@@ -248,7 +274,7 @@ class Result:
     verdict: str  # pass | fail | uncertain | error
     summary: str
     findings: list = field(default_factory=list)
-    notes: str = ""
+    cache: str = ""
     raw: str = ""
 
     def to_json(self) -> dict:
@@ -282,7 +308,7 @@ def to_result(lens: Lens, obj: dict | None, raw: str) -> Result:
     if verdict == "pass" and any(f.get("severity") == "error" for f in findings):
         verdict = "fail"  # don't trust a pass that reports errors
     return Result(lens.path, verdict, obj.get("summary", ""), findings,
-                  obj.get("notes", ""), raw)
+                  obj.get("cache", ""), raw)
 
 
 # No Bash at all: even "read-only" git subcommands accept --output=<file>.

@@ -1,13 +1,14 @@
 [project]
-name = "lenses"
+name = "lensmd"
 version = "0.1.0"
-description = "Lenses: natural-language claims kept next to code and verified by agents in presubmit."
+description = "lensmd: *.lens.md files of falsifiable claims kept next to code, verified by agents in presubmit."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
 
 [project.scripts]
-lens = "lenses.cli:main"
+lensmd = "lensmd.cli:main"  # `uvx lensmd check` works without --from
+lens = "lensmd.cli:main"    # short alias once installed
 
 [dependency-groups]
 dev = ["pytest>=8"]
@@ -17,7 +18,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/lenses"]
+packages = ["src/lensmd"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

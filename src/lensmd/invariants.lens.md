@@ -1,11 +1,11 @@
 ---
-title: lens tool invariants
+title: lensmd tool invariants
 scope: ["*.py"]
 ---
 
-# lens tool invariants
+# lensmd tool invariants
 
-The lens tool is the thing that enforces lenses, so it gets one too.
+lensmd is the thing that enforces lenses, so it gets one too.
 
 ## Dependencies
 
@@ -22,7 +22,7 @@ The lens tool is the thing that enforces lenses, so it gets one too.
   symlinks that resolve outside the folder.
 - Default scope (no `scope:` key) is the files directly in the lens's folder,
   not its subfolders.
-- Lens files (`*.lens.md`) and notes (anything under a `.lenses/` directory) are
+- Lens files (`*.lens.md`) and lens caches (anything under a `.lenses/` directory) are
   never part of any lens's scope.
 - The `.lens.md` suffix is defined once (`LENS_SUFFIX`); no other module
   hard-codes it.
@@ -48,8 +48,13 @@ The lens tool is the thing that enforces lenses, so it gets one too.
   since that code may come from an untrusted PR; the Codex backend runs
   in the `read-only` sandbox. The generic `cmd:` backend is the caller's
   responsibility and is documented as unsandboxed.
-- `lens check` writes into the working tree only (a) notes, when
-  `--write-notes` is passed, and (b) the files named by `--report`/`--summary`.
-  Its pass cache lives in the git directory. `lens new` and `lens copilot` are
+- `lensmd check` writes into the working tree only (a) lens caches, when
+  `--write-cache` is passed, and (b) the files named by `--report`/`--summary`.
+  Lens caches are written with a generated banner, and the banner is stripped
+  before a cache is shown to an agent. Its pass cache lives in the git
+  directory. `lensmd new` and `lensmd copilot` are
   the only other commands that write files. `lens copilot` only removes files it
   generated itself (recognised by its marker comment).
+- Finding kinds stay neutral where the evidence is: a disagreement with an
+  unchanged claim is `drift`, never attributed to one side; only a changed
+  lens yields `code-violates-lens`.

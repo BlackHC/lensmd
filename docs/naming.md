@@ -1,45 +1,84 @@
-# Naming: lens, aspect, or something else?
+# Naming
 
-**Recommendation: `lens` / `*.lens.md`.** Keep the suffix in one constant
-(`LENS_SUFFIX` in `src/lenses/core.py`) so a rename stays cheap until the
-concept is public.
+There are three separate naming layers, and they don't have to share a name:
 
-## What the name has to carry
+| Layer | Decision |
+|-------|----------|
+| File primitive | **lens**, `<name>.lens.md`, a file of **claims** |
+| Tool, package and repo | **lensmd** (`pip install lensmd`, `uvx lensmd check`, `import lensmd`) |
+| CLI | `lensmd`, plus the alias `lens` once installed |
 
-1. **Several per folder.** One folder can have a security lens, a pricing lens
-   and an API-compatibility lens, each looking at the same code for a different
-   reason.
-2. **Partial by design.** A lens is not the full spec. It is the part of the
-   intent someone cared enough to write down.
-3. **Checking is the point.** You *look at* the code through it, and you *check*
-   the code against it.
-4. **Short, and usable as a noun, adjective and file suffix.** "Lensed code",
-   "lens check", "this folder has no lens", `pricing.lens.md`.
+This is how `pytest` runs `test_*.py` and `vale` checks prose: the tool name is
+distinctive, and the file convention is short. The suffix is defined once
+(`LENS_SUFFIX` in `src/lensmd/core.py`).
 
-## Candidates
+## Why "lens" for the file
 
-| Term | Fit | Collisions / problems |
-|------|-----|------------------------|
-| **lens** | Strong on 1–4. "Looking at code through the pricing lens" reads naturally. Several lenses on one object is the native metaphor. | FP optics (Haskell `lens`), mostly a different audience. **GitLens** (VS Code). "Lenses for GitHub" sits very close to it, so pick a different product name if this goes public. Kubernetes "Lens" IDE. Google Lens. |
-| **aspect** | Good on 1 ("aspects of the system"). | **Aspect-oriented programming** owns this word in software: AspectJ and Spring AOP aspects are *code woven into code*, which is the opposite idea. **Bazel aspects** also exist. Double collision, poor searchability. Not recommended. |
-| facet | Like lens, fewer collisions. | Weak: sounds like UI filtering (faceted search). Says nothing about checking. |
-| charter | Conveys authority and a folder-local mandate ("the charter of `billing/`"). | Implies one per folder. Heavier, more bureaucratic. Best alternative if collisions with "lens" become a problem. |
-| tenets / invariants | Precise for hard rules. | Too narrow. Lenses also hold rationale, intent and "why". "Invariant" suggests something formally checked. |
-| claims | Honest about epistemics. | Generic; awkward as a file suffix (`.claims.md`). |
+A clean two-level hierarchy is needed: a noun for the **file**, which groups
+statements by concern, and a noun for the **statements** inside it.
 
-## A real tension with "lens"
+- Words like *claims, tenets, invariants, rules* name the items, which leaves
+  no natural singular noun for the file. `pricing.claims.md` becomes "one
+  claims file".
+- Words like *spec, charter, contract, canon* name the container, but imply one
+  complete document per folder ("the charter of `billing/`"). That works
+  against a key design choice: several short, separate files in one folder
+  (`pricing`, `security`, `compat`).
+- **"A lens of claims"** covers both levels. A folder can have several lenses,
+  each a different concern, and the check reads naturally: "look at this
+  change through the pricing lens".
 
-A lens is a passive thing you look through, but these files are **normative**:
-CI fails when the code disagrees with them. That is acceptable, because the
-check is literally "look at the change through this lens". Still, the docs should
-say clearly that a lens is *binding* until someone edits it.
+## The hazard: lenses as reviewer personas
 
-## Suggested vocabulary
+The main risk with "lens" is what newcomers assume goes inside one. "Add a
+security lens to `billing/`" invites a generic, portable review prompt ("check
+for SQLi, auth bypass, secret logging"). Several agent repos already use
+`LENS.md` or "review lens" to mean exactly that. A lensmd lens is the opposite:
+**folder-local, falsifiable claims plus their rationale** ("Card PANs never enter
+this folder; only Stripe `pm_*` tokens do").
 
-- **lens**: a `*.lens.md` file with claims about code in its folder.
-- **scope**: the files a lens covers; always inside the lens's own folder.
-- **lens check**: an agent verifying a lens against code, in either direction.
-- **lens notes**: an agent's cached insights for one lens
-  (`.lenses/<name>.notes.md`), always treated as hints.
-- **drift**: code and lens disagree. It is resolved by a human choosing which
-  side is right.
+Mitigation:
+- Never introduce a lens as just "a perspective on code". Always say *a
+  folder-local file of falsifiable claims about one concern*.
+- `lensmd new` scaffolds a local-claim example and warns against reviewer
+  prompts.
+
+## Collisions considered
+
+| Name | Collision | Consequence |
+|------|-----------|-------------|
+| `lens` / `lenses` | PyPI `lenses` (functional optics, which also owns `import lenses`), PyPI `lens`, PyPI `lens-cli` (ships a `lens` binary); Haskell optics; **LSP/VS Code CodeLens**; GitLens; Kubernetes Lens; Google Lens | Fine as a *file noun*, unusable as a package name. `uvx lens` can never work from PyPI. Avoid `codelens` as a project name. |
+| `lenses-for-github` | Close to GitLens, which markets GitHub PR features. Undersells the tool, since nothing in the core is GitHub-specific | Repo renamed to `lensmd`. |
+| `lenscheck` | An existing 2026 zero-dependency Python PR reviewer with a `lenscheck` CLI | Avoid. |
+| `lensmd` | None found; free on PyPI as of 2026-11 | **Chosen.** It echoes `*.lens.md`. |
+
+## Alternatives for the concept
+
+| Term | Verdict |
+|------|---------|
+| **aspect** | Aspect-oriented programming (AspectJ, Spring AOP: *code woven into code*) and Bazel aspects. A double collision that also suggests the wrong idea. |
+| **charter** | The best fallback; `charter` and `charters` are free on PyPI. Too heavy for a 12-line file about `_apply()`, and it implies one per folder. |
+| **pact** | Short, two-sided and binding, but taken by Pact contract testing. |
+| **gauge** | A good metaphor (several go/no-go gauges on one part), but taken by Thoughtworks Gauge, which is itself a Markdown spec tool. |
+| **brief** | Handles short, multiple and rationale, but sounds like a kickoff input, not a standing rule enforced years later. |
+| **rubric** | Invites fuzzy 1–5 LLM-judge scoring instead of crisp falsifiable claims. |
+| **facet** | Sounds like faceted search; says nothing about checking. |
+
+## Vocabulary
+
+- **lens**: a `*.lens.md` file of claims about code in its folder, on one concern.
+- **claim**: one falsifiable statement in a lens.
+- **scope**: the files a lens covers, always inside the lens's folder. A file
+  is **covered** or **uncovered**, and **lens coverage** works like test
+  coverage. (Not "lensed", which sounds like gravitational lensing.)
+- **lens check**: an agent verifying a lens against code.
+- **lens cache**: `.lenses/<name>.cache.md`, agent-generated hints (a claim →
+  code map and shortcuts). It has a generated banner and is never a source of
+  claims.
+- **Finding kinds:**
+  - `code-violates-lens`: the lens was changed, so the direction is known and
+    the code must catch up.
+  - `drift`: code and an unchanged claim disagree. The agent can't know whether
+    it's a bug or an intended rule change, so a human decides.
+  - `lens-stale`: the lens names something that was renamed or removed.
+  - `lens-ambiguous`: a claim can't be checked as written.

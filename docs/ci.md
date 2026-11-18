@@ -4,8 +4,8 @@
 
 | Job | Secrets | What it does |
 |-----|---------|--------------|
-| `lint` | none | unit tests, `lens lint`, `lens copilot --check`, `lens affected` |
-| `check` | agent credentials | `lens check --base <base.sha> --head <head.sha>` with Claude Code, only for the affected lenses |
+| `lint` | none | unit tests, `lensmd lint`, `lensmd copilot --check`, `lensmd affected` |
+| `check` | agent credentials | `lensmd check --base <base.sha> --head <head.sha>` with Claude Code, only for the affected lenses |
 
 ## Enable the agent check
 
@@ -21,7 +21,7 @@ gh secret set CLAUDE_CODE_OAUTH_TOKEN
 ```
 
 Without a secret, the `check` job fails with an explicit error instead of
-passing silently. Then make `lenses / check` a **required status check** in the
+passing silently. Then make `lint` and `check` **required status checks** (require both: if `lint` fails, `check` is skipped, and a skipped required check counts as passing) in the
 branch protection rules or ruleset for `main`.
 
 ## Safety model
@@ -31,32 +31,32 @@ supplies its own copy of `lenses.yml`, so anyone who can push a branch can
 already run code with the repository's secrets. That is true of any GitHub
 workflow and is not specific to lenses. Fork PRs never receive secrets, so
 their `check` job fails with the "no credentials" error. Maintainers can run
-the check locally instead (`lens check --base origin/main`).
+the check locally instead (`lensmd check --base origin/main`).
 
 Within that boundary, the workflow adds defence in depth:
 
 - It triggers on `pull_request` only, never `pull_request_target`, with
   `contents: read`.
-- The `check` job runs the `lens` tool from the PR's **base** commit, not the
+- The `check` job runs the `lensmd` tool from the PR's **base** commit, not the
   PR's copy.
 - The agent only *reads* the PR's files: Claude gets Read, Grep and Glob, with
   no shell. It also ignores the checkout's project settings and MCP config
   (`--setting-sources user --strict-mcp-config`), so hooks added in a PR don't
   run. The lens checker's own presubmit lens found this hole.
 - **Prompt injection remains possible.** The PR author controls the code and
-  notes that the agent reads. Read-only tools limit the damage to a wrong
+  lens caches that the agent reads. Read-only tools limit the damage to a wrong
   verdict, and human review of the PR is still required.
-- Results go to the job summary (including proposed notes) and to a
+- Results go to the job summary (including the proposed lens cache) and to a
   `lens-report.json` artifact. GitHub annotations point at file:line. CI never
   pushes commits.
 
 ## Local equivalent
 
 ```bash
-uv run lens check                    # vs. merge-base with origin/main, incl. uncommitted
-uv run lens check --agent codex      # use Codex instead (read-only sandbox)
-uv run lens check --all --force      # full audit of every lens
-uv run lens prompt <lens>            # print the exact prompt, for any other agent
+uv run lensmd check                    # vs. merge-base with origin/main, incl. uncommitted
+uv run lensmd check --agent codex      # use Codex instead (read-only sandbox)
+uv run lensmd check --all --force      # full audit of every lens
+uv run lensmd prompt <lens>            # print the exact prompt, for any other agent
 ```
 
 ## GitHub Copilot
@@ -65,7 +65,7 @@ Copilot has no headless CLI-style gate in this setup yet, so it gets lenses
 through **path-specific custom instructions**:
 
 ```bash
-uv run lens copilot          # writes .github/instructions/lens--*.instructions.md
+uv run lensmd copilot          # writes .github/instructions/lens--*.instructions.md
 ```
 
 Each generated file has an `applyTo` glob built from the lens's scope and
@@ -73,7 +73,7 @@ contains the lens text. GitHub Copilot code review and the Copilot coding agent
 load these automatically for matching files. To get Copilot reviews on every
 PR, enable "Automatically request Copilot code review" in a ruleset. This is
 **advisory**: Copilot comments, it doesn't gate. The `lint` job enforces that
-the generated files stay in sync with the lenses (`lens copilot --check`).
+the generated files stay in sync with the lenses (`lensmd copilot --check`).
 
 To use the Copilot CLI (or any other agent) as the gate instead,
 `--agent 'cmd:<command>'` sends the prompt on stdin and parses the JSON

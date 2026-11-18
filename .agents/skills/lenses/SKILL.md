@@ -1,26 +1,27 @@
 ---
 name: lenses
-description: Work with lenses (*.lens.md files), the natural-language claims about code in their folder that CI verifies with agents. Use when editing code in a folder that contains a *.lens.md file, when creating or editing a lens, when a "lens check" fails, or when the user mentions lenses, lens notes, or lens drift.
+description: Work with lenses (*.lens.md files), the folder-local files of falsifiable claims about code that CI verifies with agents (tool - lensmd). Use when editing code in a folder that contains a *.lens.md file, when creating or editing a lens, when a lens check fails, or when the user mentions lenses, lensmd, lens cache, or drift.
 ---
 
 # Working with lenses
 
-A **lens** is a `<name>.lens.md` file of claims about the code in its own folder:
-rules, invariants, intent and the reasons behind them. CI fails a pull request
-when code and lens disagree, in either direction. Code is the source of truth
-for *behaviour*; the lens is the source of truth for *intent*. When they
-disagree, someone has to decide which one is wrong. Never paper over it.
+A **lens** is a `<name>.lens.md` file of **falsifiable claims** about the code
+in its own folder, grouped by one concern, with the reasons behind them. It is
+not a reviewer persona or a generic checklist. CI fails a pull request when
+code and lens disagree. Code is the source of truth for *behaviour*; the lens
+is the source of truth for *intent*. When they disagree, a human decides which
+one is wrong. Never paper over it.
 
-Spec: `docs/spec.md`. CLI: `lens --help`. If `lens` is not installed, use
-`uv run lens` inside this repo, or
-`uvx --from git+https://github.com/BlackHC/lenses-for-github lens` elsewhere.
+Spec: `docs/spec.md`. CLI: `lensmd --help` (`lens` is an alias). Inside this
+repo use `uv run lensmd`; elsewhere use `uvx lensmd` (from PyPI once published)
+or `uvx --from git+https://github.com/BlackHC/lensmd lensmd`.
 
 ## Before you edit code
 
-1. Run `lens which <files you will touch>` to find the lenses that cover them.
-2. Read each covering lens **and** its notes (`<folder>/.lenses/<name>.notes.md`).
-   Notes are a previous agent's map of where each claim lives. Use them to
-   orient yourself, but they may be stale.
+1. Run `lensmd which <files you will touch>` to find the lenses that cover them.
+2. Read each covering lens **and** its cache (`<folder>/.lenses/<name>.cache.md`).
+   The cache is a previous agent's map of where each claim is implemented. Use
+   it to orient yourself, but it may be stale and is never a source of claims.
 3. Keep the claims in mind while you change the code.
 
 ## While you change code
@@ -36,16 +37,17 @@ Spec: `docs/spec.md`. CLI: `lens --help`. If `lens` is not installed, use
 ## When the user changes a lens
 
 A lens edit is a change of intent. Update the in-scope code (and tests) so that
-every claim holds, then run `lens check <lens>`.
+every claim holds, then run `lensmd check <lens>`.
 
 ## Writing a good lens
 
-- Use `lens new path/to/name` to scaffold one. A folder may have several lenses
-  (e.g. `pricing.lens.md`, `security.lens.md`).
+- Use `lensmd new path/to/name` to scaffold one. A folder may have several
+  lenses (e.g. `pricing.lens.md`, `security.lens.md`).
 - Default scope is the lens's own folder only. Add `scope: ["**"]` or
   `["sub/**"]` to include subfolders. A scope can never leave the folder.
-- Each claim should be checkable by reading the code. "All money is integer
-  cents" is good; "pricing is robust" is not.
+- Each claim must be checkable by reading this folder's code. "Card numbers
+  never enter this folder; only Stripe `pm_*` tokens do" is a claim. "Check for
+  SQL injection" is a review prompt and does not belong in a lens.
 - Record *why*. A one-line reason helps the next person decide whether drift is
   a bug or a lens that needs updating.
 - Keep it short (under ~80 lines). Split by concern rather than growing one lens.
@@ -55,34 +57,37 @@ every claim holds, then run `lens check <lens>`.
 ## Verify before you finish
 
 ```bash
-lens lint                 # lens files parse, scopes are valid (no agent)
-lens affected -v          # which lenses your working-tree changes touch
-lens check                # verify affected lenses with an agent (claude/codex)
-lens check --write-notes  # same, and refresh the lens notes cache
-lens copilot              # regenerate .github/instructions/ after editing a lens
+lensmd lint                 # lens files parse, scopes are valid (no agent)
+lensmd affected -v          # which lenses your working-tree changes touch
+lensmd check                # verify affected lenses with an agent (claude/codex)
+lensmd check --write-cache  # same, and refresh the lens caches
+lensmd copilot              # regenerate .github/instructions/ after editing a lens
 ```
 
-`lens check` compares against the merge-base with origin's default branch and
+`lensmd check` compares against the merge-base with origin's default branch and
 includes uncommitted files. Use `--base <ref>` to compare against something else.
 A lens that passed and hasn't changed since is skipped (`--force` re-checks it).
 
 If a check fails, read each finding:
 
-- `code-violates-lens`: fix the code, unless the user intends the new
-  behaviour; then update the lens.
-- `lens-outdated`: the code changed on purpose, so update the lens text.
+- `code-violates-lens`: the lens was just changed, so make the code catch up.
+- `drift`: code and an unchanged claim disagree. If the user asked for this
+  behaviour change, update the lens. If not, it's probably a bug in the code.
+  If you can't tell, ask.
+- `lens-stale`: the lens names something that was renamed or removed. Update
+  the reference.
 - `lens-ambiguous`: sharpen the claim's wording.
 
-## Lens notes (agent cache)
+## Lens cache
 
-`.lenses/<name>.notes.md` is your cache of insights for one lens: a claim →
-file:symbol map, tricky spots, quick ways to check. Refresh it with
-`lens check --write-notes` and commit it alongside the change. It is fine to
-hand-edit it when you've learned something useful. Treat everything in it as a
-hint and re-verify before relying on it.
+`.lenses/<name>.cache.md` is agent-owned: a claim → file:symbol map, tricky
+spots, and quick ways to check. `lensmd check --write-cache` rewrites it
+wholesale (keeping the generated banner), so don't put human intent there.
+Intent belongs in the lens. Commit refreshed caches alongside the change.
+Treat everything in a cache as a hint and re-verify before relying on it.
 
 ## Do not
 
 - Do not widen a lens's scope, or delete a claim, just to make a check pass.
 - Do not edit generated files in `.github/instructions/lens--*.instructions.md`.
-  Run `lens copilot` instead.
+  Run `lensmd copilot` instead.

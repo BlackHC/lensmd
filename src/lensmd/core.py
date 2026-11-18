@@ -15,8 +15,8 @@ from pathlib import Path, PurePosixPath
 
 # Single source of truth for the naming convention (see docs/naming.md).
 LENS_SUFFIX = ".lens.md"
-NOTES_DIR = ".lenses"
-NOTES_SUFFIX = ".notes.md"
+META_DIR = ".lenses"
+CACHE_SUFFIX = ".cache.md"
 
 DEFAULT_SCOPE = ("*",)  # files directly in the lens's folder
 KNOWN_KEYS = {"title", "scope", "exclude"}
@@ -169,8 +169,8 @@ class Lens:
         return "" if parent == "." else parent
 
     @property
-    def notes_path(self) -> str:
-        return _join(self.folder, NOTES_DIR, self.name + NOTES_SUFFIX)
+    def cache_path(self) -> str:
+        return _join(self.folder, META_DIR, self.name + CACHE_SUFFIX)
 
     def relative(self, repo_path: str) -> str | None:
         """Path relative to the lens folder, or None if outside it."""
@@ -197,9 +197,9 @@ def _join(*parts: str) -> str:
 
 
 def is_lens_metadata(repo_path: str) -> bool:
-    """Lens files and lens notes are never part of any lens's scope."""
+    """Lens files and lens cache are never part of any lens's scope."""
     p = PurePosixPath(repo_path)
-    return p.name.endswith(LENS_SUFFIX) or NOTES_DIR in p.parts
+    return p.name.endswith(LENS_SUFFIX) or META_DIR in p.parts
 
 
 def _as_tuple(value, key: str) -> tuple[str, ...]:

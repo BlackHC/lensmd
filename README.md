@@ -1,12 +1,13 @@
-# Lenses
+# lensmd
 
-**Natural-language claims that live next to the code, checked by agents on every pull request.**
+**`*.lens.md`: folder-local files of falsifiable claims that live next to the code, checked by
+agents on every pull request.**
 
 ```
 examples/bookshop/
   pricing.py
   pricing.lens.md          ← "Discounts never stack: only the single largest applies."
-  .lenses/pricing.notes.md ← what the last agent learned while checking it
+  .lenses/pricing.cache.md ← agent-owned cache: where each claim lives, how to check it
 ```
 
 Change `max(candidates)` to `sum(candidates)` and the presubmit fails (Codex output, abridged):
@@ -29,15 +30,21 @@ See [docs/manifesto.md](docs/manifesto.md), the draft Part II of
 
 ## Concepts
 
-- **Lens:** `<name>.lens.md`, Markdown claims about code in its folder. A folder can have
-  several lenses (pricing, security, compatibility).
+- **Lens:** `<name>.lens.md`, falsifiable claims (and their *why*) about the code in its
+  folder, one concern per lens. A folder can have several (pricing, security, compatibility).
+  A lens is not a reviewer persona: "only Stripe `pm_*` tokens enter this folder", not
+  "check for SQL injection".
 - **Scope:** which files a lens covers. By default this is the lens's own folder only. Lenses
   can opt into subfolders (`"**"`, `"handlers/**"`) but can **never** reach outside their
   folder.
 - **Both directions:** a code change in scope triggers a check that the lens still holds. A
   lens change triggers a check that all in-scope code satisfies the new intent.
-- **Notes:** `.lenses/<name>.notes.md`, an agent's cached map of where each claim lives
-  and how to check it. These are hints, always re-verified, and committed and reviewed like code.
+- **Lens cache:** `.lenses/<name>.cache.md`, an agent-owned map of where each claim lives and
+  how to check it. It is generated (with a banner), always re-verified, never a source of claims,
+  and committed and reviewed like code.
+- **Findings:** `code-violates-lens` (lens changed, code must catch up), `drift` (code and an
+  unchanged claim disagree, so a human decides which side is right), `lens-stale` (lens names
+  something that no longer exists), `lens-ambiguous`.
 
 Full format: [docs/spec.md](docs/spec.md). Naming rationale (lens vs aspect vs …):
 [docs/naming.md](docs/naming.md).
@@ -45,38 +52,39 @@ Full format: [docs/spec.md](docs/spec.md). Naming rationale (lens vs aspect vs �
 ## CLI
 
 ```bash
-uv run lens list                    # lenses and their scopes
-uv run lens which src/foo.py        # which lenses cover this file?
-uv run lens lint                    # validate lenses/scopes (no agent)
-uv run lens affected -v             # lenses touched by your changes (no agent)
-uv run lens check                   # verify affected lenses with claude or codex
-uv run lens check --agent codex --write-notes
-uv run lens check --all --force     # full audit
-uv run lens prompt <lens>           # the exact prompt, for any other agent
-uv run lens copilot                 # generate Copilot path-specific instructions
-uv run lens new src/billing/rules   # scaffold a lens
+uv run lensmd list                    # lenses and their scopes
+uv run lensmd which src/foo.py        # which lenses cover this file?
+uv run lensmd lint                    # validate lenses/scopes (no agent)
+uv run lensmd affected -v             # lenses touched by your changes (no agent)
+uv run lensmd check                   # verify affected lenses with claude or codex
+uv run lensmd check --agent codex --write-cache
+uv run lensmd check --all --force     # full audit
+uv run lensmd prompt <lens>           # the exact prompt, for any other agent
+uv run lensmd copilot                 # generate Copilot path-specific instructions
+uv run lensmd new src/billing/rules   # scaffold a lens
 ```
 
-Install elsewhere: `uv tool install git+https://github.com/BlackHC/lenses-for-github`.
+`lens` is a short alias for `lensmd`. Elsewhere: `uvx --from git+https://github.com/BlackHC/lensmd lensmd check`
+(`uvx lensmd check` once it's published to PyPI, where the name is free).
 Requires Python ≥ 3.10 and nothing else. Agent backends: `claude` (Read/Grep/Glob only),
 `codex` (read-only sandbox), or `cmd:<anything>`.
 
 ## Presubmit
 
-`.github/workflows/lenses.yml` runs unit tests and lint without secrets, then `lens check` on
+`.github/workflows/lenses.yml` runs unit tests and lint without secrets, then `lensmd check` on
 the PR's affected lenses with Claude Code. Set `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`
-and make `lenses / check` a required check. Details, safety model and Copilot integration:
+and make `lint` and `check` required checks (both are required on `main` here). Details, safety model and Copilot integration:
 [docs/ci.md](docs/ci.md).
 
 ## Agent skills
 
 `.agents/skills/lenses/SKILL.md` (Codex) is the same file as `.claude/skills/lenses/` (a
-symlink, for Claude Code). It tells agents to read covering lenses and notes before editing,
-to update lenses only for intended behaviour changes, and to run `lens check` before finishing.
+symlink, for Claude Code). It tells agents to read covering lenses and caches before editing,
+to update lenses only for intended behaviour changes, and to run `lensmd check` before finishing.
 
 ## Status
 
-v0 prototype. The repo dogfoods itself: `src/lenses/invariants.lens.md` and
+v0 prototype. The repo dogfoods itself: `src/lensmd/invariants.lens.md` and
 `.github/workflows/presubmit.lens.md`. The first self-checks found real issues in the tool:
 "read-only" `git diff` can write files via `--output=`, and `claude -p` would have loaded hooks
 from the checked-out `.claude/settings.json`. Both are fixed, and each fix is now a claim in a lens.

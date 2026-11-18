@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from lenses import cli, git
-from lenses.check import affected_lenses, build_prompt, extract_json, to_result
-from lenses.core import (LensError, glob_to_regex, parse_frontmatter, parse_lens,
+from lensmd import cli, git
+from lensmd.check import affected_lenses, build_prompt, extract_json, to_result
+from lensmd.core import (LensError, glob_to_regex, parse_frontmatter, parse_lens,
                          symlink_escapes, validate_pattern)
 
 # --------------------------------------------------------------------------- #
@@ -57,7 +57,7 @@ def test_recursive_shorthand_and_exclude():
 def test_lens_metadata_never_in_scope():
     lens = parse_lens("l.lens.md", "---\nscope: recursive\n---\n- c\n")
     assert not lens.covers("other.lens.md")
-    assert not lens.covers("sub/.lenses/x.notes.md")
+    assert not lens.covers("sub/.lenses/x.cache.md")
     assert lens.covers("sub/code.py")
 
 
@@ -85,7 +85,7 @@ def test_unparseable_output_is_error():
 
 
 def test_pass_with_error_findings_becomes_fail():
-    r = to_result(LENS, {"verdict": "pass", "summary": "", "notes": "",
+    r = to_result(LENS, {"verdict": "pass", "summary": "", "cache": "",
                          "findings": [{"severity": "error"}]}, "")
     assert r.verdict == "fail"
 
@@ -178,9 +178,9 @@ def test_symlink_escape_detected(repo):
     assert cli.main(["-C", str(repo), "lint"]) == 1
 
 
-def test_prompt_contains_lens_notes_and_diff(repo):
+def test_prompt_contains_lens_cache_and_diff(repo):
     (repo / "pkg/.lenses").mkdir()
-    (repo / "pkg/.lenses/api.notes.md").write_text("NOTE-MARKER\n")
+    (repo / "pkg/.lenses/api.cache.md").write_text("NOTE-MARKER\n")
     (repo / "pkg/api.py").write_text("x = 'DIFF-MARKER'\n")
     [a] = affected(repo)
     p = build_prompt(repo, a, a.lens, git.list_files(repo), "HEAD", None)
@@ -196,12 +196,18 @@ def test_check_reports_deleted_lens(repo, capsys):
 def test_check_with_fake_agent(repo, tmp_path_factory, capsys):
     fake = tmp_path_factory.mktemp("bin") / "fake.sh"
     fake.write_text('#!/bin/sh\ncat >/dev/null\necho \'{"verdict":"fail","summary":"s",'
-                    '"notes":"n","findings":[{"severity":"error","kind":"code-violates-lens",'
+                    '"cache":"n","findings":[{"severity":"error","kind":"code-violates-lens",'
                     '"claim":"c","file":"pkg/api.py","line":1,"explanation":"e","suggestion":""}]}\'\n')
     fake.chmod(0o755)
     (repo / "pkg/api.py").write_text("x = 3\n")
     report = tmp_path_factory.mktemp("out") / "r.json"
     rc = cli.main(["-C", str(repo), "check", "--agent", f"cmd:{fake}", "--report", str(report),
-                   "--summary", os.devnull])
+                   "--summary", os.devnull, "--write-cache"])
     assert rc == 1
     assert json.loads(report.read_text())[0]["verdict"] == "fail"
+    cache = (repo / "pkg/.lenses/api.cache.md").read_text()
+    assert cache.startswith("<!-- lensmd cache for pkg/api.lens.md") and cache.endswith("n\n")
+    # the banner is stripped before the cache is shown to the next agent
+    [a] = affected(repo)
+    p = build_prompt(repo, a, a.lens, git.list_files(repo), "HEAD", None)
+    assert "<cache path=\"pkg/.lenses/api.cache.md\">\nn\n" in p and "lensmd cache for" not in p
