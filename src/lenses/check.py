@@ -1,0 +1,375 @@
+"""Which lenses does a change touch, and how do we ask an agent to verify them?"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import git
+from .core import LENS_SUFFIX, Lens, is_lens_metadata
+
+MAX_DIFF_CHARS = 60_000
+MAX_SCOPE_LIST = 400
+
+# --------------------------------------------------------------------------- #
+# Selecting lenses from a diff (both directions)
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class Affected:
+    lens: Lens
+    lens_changed: bool = False
+    changed_files: list[str] = field(default_factory=list)  # in-scope code paths
+
+    @property
+    def reasons(self) -> list[str]:
+        r = []
+        if self.lens_changed:
+            r.append("lens changed: verify all in-scope code against it")
+        if self.changed_files:
+            r.append(f"{len(self.changed_files)} in-scope file(s) changed")
+        return r
+
+
+def affected_lenses(lenses: list[Lens], changes: list[git.Change]) -> list[Affected]:
+    result = []
+    for lens in lenses:
+        a = Affected(lens)
+        for ch in changes:
+            if lens.path in ch.paths:
+                a.lens_changed = True
+            for p in ch.paths:
+                if lens.covers(p) and p not in a.changed_files:
+                    a.changed_files.append(p)
+        if a.lens_changed or a.changed_files:
+            result.append(a)
+    return result
+
+
+def deleted_lenses(changes: list[git.Change]) -> list[str]:
+    return [c.path for c in changes if c.status == "D" and c.path.endswith(LENS_SUFFIX)]
+
+
+def unlensed_changes(lenses: list[Lens], changes: list[git.Change]) -> list[str]:
+    """Changed code that no lens covers (informational)."""
+    out = []
+    for ch in changes:
+        if is_lens_metadata(ch.path):
+            continue
+        if not any(lens.covers(ch.path) for lens in lenses):
+            out.append(ch.path)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Verdict schema (strict-mode compatible: everything required, no extras)
+# --------------------------------------------------------------------------- #
+
+VERDICT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["verdict", "summary", "findings", "notes"],
+    "properties": {
+        "verdict": {"type": "string", "enum": ["pass", "fail", "uncertain"]},
+        "summary": {"type": "string"},
+        "findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["severity", "kind", "claim", "file", "line", "explanation", "suggestion"],
+                "properties": {
+                    "severity": {"type": "string", "enum": ["error", "warning"]},
+                    "kind": {
+                        "type": "string",
+                        "enum": ["code-violates-lens", "lens-outdated", "lens-ambiguous", "other"],
+                    },
+                    "claim": {"type": "string"},
+                    "file": {"type": ["string", "null"]},
+                    "line": {"type": ["integer", "null"]},
+                    "explanation": {"type": "string"},
+                    "suggestion": {"type": "string"},
+                },
+            },
+        },
+        "notes": {"type": "string"},
+    },
+}
+
+# --------------------------------------------------------------------------- #
+# Prompt
+# --------------------------------------------------------------------------- #
+
+PROMPT_TEMPLATE = """\
+You are verifying a LENS: a Markdown file of natural-language claims that live
+next to the code they describe. Lenses are checked claims, not generated specs:
+the code is the source of truth for behaviour, the lens is the source of truth
+for intent. Your job is to find disagreements between them so a human can
+resolve each one deliberately.
+
+You are running READ-ONLY. Do not modify files. Use your tools to read the
+in-scope files and run read-only git commands (git diff, git log, git show) if
+you need more context than is shown below.
+
+## The lens
+
+Path: `{lens_path}`
+Scope (relative to `{folder_display}`): include {scope}, exclude {exclude}.
+Only files inside the lens's own folder can ever be in scope.
+
+<lens>
+{lens_text}
+</lens>
+
+## Why this lens is being checked
+
+{reasons}
+
+## What to verify
+
+{instructions}
+
+Report:
+- `code-violates-lens` when code contradicts a claim. Quote the claim.
+- `lens-outdated` when the lens states something the code no longer does and
+  the code change looks intentional (the lens needs updating, not the code).
+- `lens-ambiguous` when a claim is too vague to check; suggest a sharper wording.
+Use severity `error` for contradictions and `warning` for ambiguity or risk.
+Verdict: `pass` if no errors; `fail` if any error; `uncertain` only if you could
+not inspect what you needed. Point to file and line wherever you can.
+
+Claims that are out of the lens's scope, or about things you cannot check
+statically, are not failures; mention them in the summary at most.
+
+## Notes cache
+
+Below are notes a previous verification left for this lens. They are HINTS
+that may be stale: re-verify anything you rely on against the actual code.
+{notes_block}
+
+In the `notes` field, return the full replacement notes (Markdown, under ~60
+lines): a map of where each claim is implemented (file:symbol), tricky spots,
+and how to check each claim quickly next time. Do not include the verdict.
+
+## In-scope files ({n_scope})
+
+{scope_files}
+
+## Diff ({diff_desc})
+
+```diff
+{diff}
+```
+
+Respond with ONLY a JSON object matching this schema, no prose around it:
+
+{schema}
+"""
+
+INSTR_LENS_CHANGED = """\
+The lens itself changed. Verify that ALL in-scope code satisfies the lens as it
+now reads, paying most attention to claims that were added or edited in the
+diff. If code no longer matches an edited claim, that is `code-violates-lens`:
+the lens change is the new intent and the code must catch up."""
+
+INSTR_CODE_CHANGED = """\
+In-scope code changed. Verify that (1) the changed code does not violate any
+claim in the lens, and (2) the lens does not now describe behaviour that the
+change removed or altered (`lens-outdated`). Unchanged in-scope code only needs
+to be read as far as the claims require."""
+
+INSTR_FULL = """\
+No diff: audit the whole lens. Verify every claim against all in-scope code."""
+
+
+def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
+                 base: str | None, head: str | None) -> str:
+    scoped = lens.scope_files(files)
+    if a is None:
+        reasons, instructions = "Full audit requested.", INSTR_FULL
+        diff, diff_desc = "", "none"
+    else:
+        reasons = "\n".join(f"- {r}" for r in a.reasons)
+        parts = []
+        if a.lens_changed:
+            parts.append(INSTR_LENS_CHANGED)
+        if a.changed_files:
+            parts.append(INSTR_CODE_CHANGED)
+        instructions = "\n\n".join(parts)
+        diff_paths = ([lens.path] if a.lens_changed else []) + a.changed_files
+        diff = git.diff(root, base or "HEAD", head, diff_paths)
+        diff_desc = f"{base[:12] if base else 'HEAD'}...{head[:12] if head else 'working tree'}"
+        if len(diff) > MAX_DIFF_CHARS:
+            diff = diff[:MAX_DIFF_CHARS] + "\n... [diff truncated; run `git diff` for the rest]"
+            diff_desc += ", truncated"
+
+    notes_file = root / lens.notes_path
+    if notes_file.is_file():
+        notes_block = f"\n<notes path=\"{lens.notes_path}\">\n{notes_file.read_text()}\n</notes>"
+    else:
+        notes_block = "\n(no notes yet)"
+
+    listing = "\n".join(f"- {f}" for f in scoped[:MAX_SCOPE_LIST])
+    if len(scoped) > MAX_SCOPE_LIST:
+        listing += f"\n- ... and {len(scoped) - MAX_SCOPE_LIST} more"
+
+    return PROMPT_TEMPLATE.format(
+        lens_path=lens.path,
+        folder_display=lens.folder or "repository root",
+        scope=", ".join(f"`{p}`" for p in lens.scope),
+        exclude=", ".join(f"`{p}`" for p in lens.exclude) or "nothing",
+        lens_text=lens.text.strip(),
+        reasons=reasons,
+        instructions=instructions,
+        notes_block=notes_block,
+        n_scope=len(scoped),
+        scope_files=listing or "(none)",
+        diff_desc=diff_desc,
+        diff=diff.strip() or "(no diff)",
+        schema=json.dumps(VERDICT_SCHEMA, indent=1),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Backends
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class Result:
+    lens: str
+    verdict: str  # pass | fail | uncertain | error
+    summary: str
+    findings: list = field(default_factory=list)
+    notes: str = ""
+    raw: str = ""
+
+    def to_json(self) -> dict:
+        return {k: v for k, v in self.__dict__.items() if k != "raw"}
+
+
+def extract_json(text: str) -> dict | None:
+    """Find the verdict object in an agent's free-text answer."""
+    text = text.strip()
+    fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
+    for candidate in [text, *fenced, text[text.find("{"): text.rfind("}") + 1]]:
+        try:
+            obj = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(obj, dict) and "verdict" in obj:
+            return obj
+    return None
+
+
+def to_result(lens: Lens, obj: dict | None, raw: str) -> Result:
+    """Fail closed: anything we can't parse is an error, never a pass."""
+    if obj is None:
+        return Result(lens.path, "error", "could not parse agent output", raw=raw)
+    verdict = obj.get("verdict")
+    findings = obj.get("findings") or []
+    if verdict not in ("pass", "fail", "uncertain"):
+        return Result(lens.path, "error", f"invalid verdict {verdict!r}", raw=raw)
+    if verdict == "pass" and any(f.get("severity") == "error" for f in findings):
+        verdict = "fail"  # don't trust a pass that reports errors
+    return Result(lens.path, verdict, obj.get("summary", ""), findings,
+                  obj.get("notes", ""), raw)
+
+
+READ_ONLY_TOOLS = [
+    "Read", "Grep", "Glob",
+    "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git ls-files:*)",
+]
+
+
+def run_claude(root: Path, prompt: str, model: str | None, timeout: int) -> tuple[dict | None, str]:
+    cmd = [
+        "claude", "-p",
+        "--output-format", "json",
+        "--json-schema", json.dumps(VERDICT_SCHEMA),
+        "--tools", "Read,Grep,Glob,Bash",
+        "--allowedTools", *READ_ONLY_TOOLS,
+        "--permission-mode", "dontAsk",
+    ]
+    if model:
+        cmd += ["--model", model]
+    proc = subprocess.run(cmd, cwd=root, input=prompt, capture_output=True,
+                          text=True, timeout=timeout)
+    raw = proc.stdout + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
+    try:
+        envelope = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return extract_json(proc.stdout), raw
+    if isinstance(envelope, dict):
+        if isinstance(envelope.get("structured_output"), dict):
+            return envelope["structured_output"], raw
+        if isinstance(envelope.get("result"), str):
+            return extract_json(envelope["result"]), raw
+    return None, raw
+
+
+def run_codex(root: Path, prompt: str, model: str | None, timeout: int) -> tuple[dict | None, str]:
+    with tempfile.TemporaryDirectory() as tmp:
+        schema = Path(tmp, "schema.json")
+        schema.write_text(json.dumps(VERDICT_SCHEMA))
+        last = Path(tmp, "last.txt")
+        cmd = ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check",
+               "--output-schema", str(schema), "-o", str(last)]
+        if model:
+            cmd += ["-m", model]
+        cmd.append("-")
+        proc = subprocess.run(cmd, cwd=root, input=prompt, capture_output=True,
+                              text=True, timeout=timeout)
+        out = last.read_text() if last.exists() else ""
+    raw = out + "\n[stdout]\n" + proc.stdout[-4000:] + "\n[stderr]\n" + proc.stderr[-4000:]
+    return extract_json(out), raw
+
+
+def run_command(command: str):
+    """Generic backend: prompt on stdin, answer (containing the JSON) on stdout.
+    Use for Copilot CLI or any other agent, e.g. --agent 'cmd:copilot -p -'."""
+    def runner(root: Path, prompt: str, model: str | None, timeout: int):
+        proc = subprocess.run(shlex.split(command), cwd=root, input=prompt,
+                              capture_output=True, text=True, timeout=timeout)
+        return extract_json(proc.stdout), proc.stdout + "\n[stderr]\n" + proc.stderr
+    return runner
+
+
+def get_backend(name: str):
+    if name.startswith("cmd:"):
+        return run_command(name[4:])
+    backends = {"claude": run_claude, "codex": run_codex}
+    if name not in backends:
+        raise ValueError(f"unknown agent {name!r} (choose claude, codex or cmd:<command>)")
+    if not shutil.which(name):
+        raise ValueError(f"'{name}' is not on PATH")
+    return backends[name]
+
+
+def detect_agent() -> str:
+    env = os.environ.get("LENS_AGENT")
+    if env:
+        return env
+    for name in ("claude", "codex"):
+        if shutil.which(name):
+            return name
+    raise ValueError("no agent found: install claude or codex, or pass --agent")
+
+
+def verify(root: Path, lens: Lens, prompt: str, agent: str, model: str | None,
+           timeout: int) -> Result:
+    try:
+        obj, raw = get_backend(agent)(root, prompt, model, timeout)
+    except subprocess.TimeoutExpired:
+        return Result(lens.path, "error", f"agent timed out after {timeout}s")
+    except (OSError, ValueError) as e:
+        return Result(lens.path, "error", str(e))
+    return to_result(lens, obj, raw)

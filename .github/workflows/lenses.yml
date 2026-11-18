@@ -1,0 +1,72 @@
+name: lenses
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lenses-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # No secrets here: unit tests, lens lint, and which lenses the PR touches.
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run pytest -q
+      - run: cd examples/bookshop && uv run --with pytest pytest -q
+      - run: uv run lens lint
+      - name: Affected lenses
+        if: github.event_name == 'pull_request'
+        run: |
+          uv run lens affected -v \
+            --base ${{ github.event.pull_request.base.sha }} \
+            --head ${{ github.event.pull_request.head.sha }}
+
+  # The agent check. Runs only the lenses affected by base...head.
+  check:
+    needs: lint
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Require agent credentials
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+            echo "::error title=lenses::No agent credentials. Add a repository secret:" \
+                 "'gh secret set ANTHROPIC_API_KEY' or 'gh secret set CLAUDE_CODE_OAUTH_TOKEN'" \
+                 "(token from 'claude setup-token'). Forked PRs never receive secrets."
+            exit 1
+          fi
+      - run: npm install -g @anthropic-ai/claude-code
+      - name: lens check
+        run: |
+          uv run lens check --agent claude \
+            --base ${{ github.event.pull_request.base.sha }} \
+            --head ${{ github.event.pull_request.head.sha }} \
+            --report lens-report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lens-report
+          path: lens-report.json
+          if-no-files-found: ignore

@@ -1,0 +1,48 @@
+---
+title: lens tool invariants
+scope: ["*.py"]
+---
+
+# lens tool invariants
+
+The lens tool is the thing that enforces lenses, so it gets one too.
+
+## Dependencies
+
+- The package uses only the Python standard library (Python ≥ 3.10). No
+  third-party imports, so `uvx`/`pipx` installs are instant and CI needs nothing
+  beyond Python and an agent CLI.
+
+## Scope is folder-confined
+
+- A lens's scope can never reach outside the folder that contains the lens:
+  scope/exclude patterns with `..`, absolute paths, drive letters, backslashes or
+  empty segments are rejected when the lens is parsed, `Lens.covers()` only
+  matches paths under the lens's folder, and `lens lint` reports in-scope
+  symlinks that resolve outside the folder.
+- Default scope (no `scope:` key) is the files directly in the lens's folder,
+  not its subfolders.
+- Lens files (`*.lens.md`) and notes (anything under a `.lenses/` directory) are
+  never part of any lens's scope.
+- The `.lens.md` suffix is defined once (`LENS_SUFFIX`); no other module
+  hard-codes it.
+
+## Both directions
+
+- A lens is selected for checking when the lens file itself changed, or when
+  any in-scope path changed. Renames count both the old and new path; deleted
+  files count too.
+
+## Fail closed
+
+- An agent answer that cannot be parsed, or that has an unknown verdict, is an
+  `error`, never a pass. A `pass` that lists any `error`-severity finding is
+  downgraded to `fail`. `lens check` exits non-zero unless every checked lens
+  passed.
+
+## Agents are read-only
+
+- The Claude backend restricts tools to Read, Grep, Glob and read-only git
+  commands; the Codex backend runs in the `read-only` sandbox. The tool itself
+  only writes notes when `--write-notes` is passed, and writes its pass cache
+  inside the git directory (never into the working tree).
