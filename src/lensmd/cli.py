@@ -413,10 +413,17 @@ def cmd_cache(ctx: Ctx, args) -> int:
     c, root, remote = args.cache_cmd, ctx.root, ctx.remote
     try:
         if c == "show":
+            if ctx.has_remote() and not lcache.is_setup(root, remote):
+                print("warning: lens caches are not set up in this clone; you may be seeing\n"
+                      "  stale or missing caches. Run `lensmd cache setup` once (then plain\n"
+                      "  `git fetch` keeps them current), or `lensmd cache pull` now.",
+                      file=sys.stderr)
             for l in ctx.select(args.lens):
                 hit = ctx.cache_for(l)
                 print(f"# {l.path}: " + (f"from {hit[1]}" if hit else "no cache"))
                 if hit:
+                    st = lcache.staleness(root, hit[0], [l.path, *l.scope_files(ctx.files)])
+                    print(f"# {lcache.describe_staleness(st)}")
                     print(hit[0])
         elif c == "pull":
             lcache.fetch(root, remote)

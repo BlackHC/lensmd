@@ -19,7 +19,10 @@ or `uvx --from git+https://github.com/BlackHC/lensmd lensmd`.
 ## Before you edit code
 
 1. Run `lensmd which <files you will touch>` to find the lenses that cover them.
-2. Read each covering lens **and** its cache: `lensmd cache show <lens>`.
+2. Read each covering lens **and** its cache: `lensmd cache show <lens>`. It
+   says which commit the cache describes and which files changed since; trust
+   details about those files least. If it warns that caches are not set up, run
+   `lensmd cache setup` once.
    The cache is a previous agent's map of where each claim is implemented. Use
    it to orient yourself, but it may be stale and is never a source of claims.
 3. Keep the claims in mind while you change the code.

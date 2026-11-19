@@ -158,7 +158,10 @@ statically, are not failures; mention them in the summary at most.
 
 Below is the cache a previous verification left for this lens. It contains
 HINTS that may be stale: re-verify anything you rely on against the actual code.
-It is never a source of claims; only the lens is.
+It is never a source of claims; only the lens is. It describes the code at a
+specific commit; the line before it says how that commit relates to the code you
+are checking and which files changed since. Distrust details about those files
+most, and say in the new cache which commit-specific facts you re-verified.
 {cache_block}
 
 In the `cache` field, return the full replacement cache (Markdown, under ~60
@@ -214,7 +217,7 @@ def render_cache(lens: Lens, body: str, commit: str) -> str:
     return CACHE_BANNER.format(lens=lens.path, commit=commit[:12]) + strip_banner(body.strip()) + "\n"
 
 
-from .cache import banner_commit  # noqa: E402  (single definition of the banner format)
+from .cache import banner_commit, describe_staleness, staleness  # noqa: E402,F401
 
 
 def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
@@ -242,8 +245,10 @@ def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
 
     if cache:
         text, source = cache
-        at = banner_commit(text) or "unknown"
-        cache_block = (f"\n<cache source=\"{source}\" computed-at-commit=\"{at}\">\n"
+        st = staleness(root, text, [lens.path, *scoped])
+        cache_block = (f"\n{describe_staleness(st)}\n\n"
+                       f"<cache source=\"{source}\" computed-at-commit=\"{st['commit'] or 'unknown'}\" "
+                       f"freshness=\"{st['status']}\">\n"
                        f"{strip_banner(text).rstrip()}\n</cache>")
     else:
         cache_block = "\n(no cache yet)"

@@ -368,6 +368,48 @@ def test_newest_cache_wins_both_ways(remote_pair):
     assert "local-new" in remote_files(repo, "feature")[A]
 
 
+def test_staleness_tells_the_agent_what_changed(repo):
+    c0 = git.run(repo, "rev-parse", "HEAD").strip()
+    paths = ["pkg/api.lens.md", "pkg/api.py", "pkg/handlers/h.py"]
+    st = lcache.staleness(repo, banner(c0, "x"), paths)
+    assert st["status"] == "current" and st["changed"] == []
+    (repo / "pkg/api.py").write_text("x = 2\n")
+    sh(repo, "git", "commit", "-qam", "c1")
+    (repo / "pkg/handlers/h.py").write_text("y = 3\n")  # uncommitted counts too
+    st = lcache.staleness(repo, banner(c0, "x"), paths)
+    assert st["status"] == "behind" and st["behind"] == 1
+    assert st["changed"] == ["pkg/api.py", "pkg/handlers/h.py"]
+    assert "1 commit(s) behind HEAD" in lcache.describe_staleness(st)
+    assert lcache.staleness(repo, banner("f" * 40, "x"), paths)["status"] == "unknown-commit"
+    assert lcache.staleness(repo, "no banner", paths)["status"] == "no-commit"
+    sh(repo, "git", "switch", "-q", "-c", "side", c0)
+    (repo / "other/o.py").write_text("side\n")
+    sh(repo, "git", "commit", "-qam", "side")
+    side = git.run(repo, "rev-parse", "HEAD").strip()
+    sh(repo, "git", "switch", "-q", "main")
+    assert lcache.staleness(repo, banner(side, "x"), paths)["status"] == "diverged"
+    # the prompt carries the staleness sentence
+    lens = parse_lens("pkg/api.lens.md", (repo / "pkg/api.lens.md").read_text())
+    p = build_prompt(repo, None, lens, git.list_files(repo), None, None, (banner(c0, "x"), "r"))
+    assert 'freshness="behind"' in p and "`pkg/api.py`" in p
+
+
+def test_offline_remote_degrades_gracefully(repo, tmp_path, capsys):
+    sh(repo, "git", "remote", "add", "origin", str(tmp_path / "does-not-exist.git"))
+    with pytest.raises(lcache.CacheError):
+        lcache.fetch(repo, timeout=10)
+    assert cli.main(["-C", str(repo), "cache", "pull"]) == 1   # clean error, no traceback
+    assert cli.main(["-C", str(repo), "cache", "show"]) == 0
+    assert "not set up in this clone" in capsys.readouterr().err
+    (repo / "pkg/api.py").write_text("x = 4\n")
+    fake = tmp_path / "fake.sh"
+    fake.write_text('#!/bin/sh\ncat >/dev/null\necho \'{"verdict":"pass","summary":"s",'
+                    '"cache":"c","findings":[]}\'\n')
+    fake.chmod(0o755)
+    assert cli.main(["-C", str(repo), "check", "--agent", f"cmd:{fake}", "--summary", os.devnull]) == 0
+    assert "could not fetch lens caches" in capsys.readouterr().err
+
+
 def test_snapshot_never_stores_paths_under_dot_github_at_root(repo):
     # GitHub rejects app-token pushes of trees with .github/workflows/* files.
     sha = lcache.make_snapshot(repo, {".github/workflows/.lenses/ci.cache.md": "x"}, "m")

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -145,6 +146,54 @@ def _prefer(root: Path, first: tuple[str, str] | None, second: tuple[str, str] |
     return first or second
 
 
+def staleness(root: Path, text: str | None, paths: list[str]) -> dict:
+    """How does a cache relate to the code being checked (HEAD + working tree)?
+
+    status: current | behind | diverged | unknown-commit | no-commit
+    changed: which of ``paths`` differ between the cache's commit and now.
+    """
+    commit = banner_commit(text)
+    if not commit:
+        return {"commit": None, "status": "no-commit", "behind": None, "changed": None}
+    full = git.run(root, "rev-parse", "-q", "--verify", commit + "^{commit}", check=False).strip()
+    if not full:
+        return {"commit": commit, "status": "unknown-commit", "behind": None, "changed": None}
+    head = git.run(root, "rev-parse", "HEAD").strip()
+    changed = [p for p in git.run(root, "diff", "--name-only", full, "--", *paths).splitlines()
+               if p] if paths else []
+    if full == head:
+        status, behind = "current", 0
+    elif git.run_ok(root, "merge-base", "--is-ancestor", full, head):
+        status = "behind"
+        behind = int(git.run(root, "rev-list", "--count", f"{full}..{head}").strip())
+    else:
+        status, behind = "diverged", None
+    return {"commit": commit, "status": status, "behind": behind, "changed": changed}
+
+
+def describe_staleness(st: dict, max_files: int = 30) -> str:
+    c = st["commit"]
+    if st["status"] == "no-commit":
+        return "The cache does not record which commit it describes; treat every detail as unverified."
+    if st["status"] == "unknown-commit":
+        return (f"The cache describes commit {c}, which is not available locally "
+                "(unfetched or rewritten history); treat every detail as unverified.")
+    if st["status"] == "current":
+        head = f"The cache was computed at the current commit ({c})"
+    elif st["status"] == "behind":
+        head = f"The cache was computed at {c}, {st['behind']} commit(s) behind HEAD"
+    else:
+        head = (f"The cache was computed at {c}, which is not an ancestor of HEAD "
+                "(another branch, or history was rewritten)")
+    changed = st["changed"] or []
+    if not changed:
+        return head + "; no in-scope file or the lens has changed since."
+    listing = ", ".join(f"`{p}`" for p in changed[:max_files])
+    more = f" and {len(changed) - max_files} more" if len(changed) > max_files else ""
+    return (head + f". Changed since then (lens and in-scope files, incl. uncommitted): "
+            f"{listing}{more}. Locations in those files are the most likely to be stale.")
+
+
 # --------------------------------------------------------------------------- #
 # Reading (what an agent sees)
 # --------------------------------------------------------------------------- #
@@ -179,9 +228,29 @@ def write_local(root: Path, branch: str, files: dict[str, str]) -> str:
 # --------------------------------------------------------------------------- #
 
 
+NONINTERACTIVE = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never",
+                  "GIT_SSH_COMMAND": "ssh -o BatchMode=yes"}
+
+
 def fetch(root: Path, remote: str = "origin", timeout: float | None = 60) -> None:
-    """Refresh refs/lensmd/origin/* from the server. Never touches local writes."""
-    git.run(root, "fetch", "-q", "--prune", "--no-tags", remote, FETCH_REFSPEC, timeout=timeout)
+    """Refresh refs/lensmd/origin/* from the server. Never touches local writes,
+    never prompts for credentials, and gives up after ``timeout`` seconds."""
+    env = {**os.environ, **NONINTERACTIVE}
+    if "GIT_SSH_COMMAND" in os.environ:  # respect a user's own ssh command
+        env["GIT_SSH_COMMAND"] = os.environ["GIT_SSH_COMMAND"]
+    try:
+        git.run(root, "fetch", "-q", "--prune", "--no-tags", remote, FETCH_REFSPEC,
+                env=env, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise CacheError(f"fetching lens caches from {remote!r} timed out after {timeout}s") from e
+    except git.GitError as e:
+        raise CacheError(f"could not fetch lens caches from {remote!r}: "
+                         f"{str(e).splitlines()[-1][:200]}") from e
+
+
+def is_setup(root: Path, remote: str = "origin") -> bool:
+    return FETCH_REFSPEC in git.run(root, "config", "--get-all", f"remote.{remote}.fetch",
+                                    check=False).split()
 
 
 def setup(root: Path, remote: str = "origin") -> bool:

@@ -71,7 +71,13 @@ lensmd is the thing that enforces lenses, so it gets one too.
 - Inside a snapshot, files are stored under `files/` (GitHub rejects
   workflow-token pushes of trees with `.github/workflows/*` at the root).
 - Fetching never modifies `refs/lensmd/local/*`, so it can't discard unpushed
-  writes.
+  writes. It never prompts for credentials and is time-limited. During
+  `lensmd check` a failed fetch is only a warning; caches are hints, so an
+  unreachable remote never fails or blocks a check.
+- Whenever a cache is shown (prompt or `cache show`), it comes with its
+  freshness relative to the code being checked: current, N commits behind,
+  diverged, or commit unknown. It also lists the lens and in-scope files that
+  changed since the cache's commit.
 - Remote updates are compare-and-swap (`--force-with-lease`) with retries, and
   overlay files rather than replacing the snapshot, so concurrent writers never
   lose each other's files.

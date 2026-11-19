@@ -122,6 +122,16 @@ because GitHub refuses workflow-token pushes of any tree with
   - A weekly `lensmd cache gc` drops caches of deleted branches and prunes
     base entries whose lens no longer exists.
   - Replaced snapshots become unreachable and are garbage-collected by git.
+- **Freshness:** the tool compares the cache's commit with the code being
+  checked, both in the prompt and in `lensmd cache show`. It reports one of:
+  `current`, *N commits behind*, `diverged` (another branch or rewritten
+  history), or *commit not available locally*. It also lists which in-scope
+  files and the lens have changed since that commit, including uncommitted
+  changes, so the agent knows which details to distrust most.
+- **Offline-safe:** fetches never prompt for credentials and time out. A failed
+  fetch is a warning, never an error: checks run with whatever cache is
+  available locally, labelled with its staleness. `lensmd cache show` warns
+  when this clone was never set up (`lensmd cache setup`).
 - **Content:** each cache file starts with a banner naming its lens and the
   commit it was computed at. The check prompt strips the banner, shows the
   source and commit, presents the cache as possibly stale, and tells the agent
