@@ -1,0 +1,93 @@
+---
+title: lensmd tool invariants
+scope: ["*.py"]
+---
+
+# lensmd tool invariants
+
+lensmd is the thing that enforces lenses, so it gets one too.
+
+## Dependencies
+
+- The package uses only the Python standard library (Python ≥ 3.10). No
+  third-party imports, so `uvx`/`pipx` installs are instant and CI needs nothing
+  beyond Python and an agent CLI.
+
+## Scope is folder-confined
+
+- A lens's scope can never reach outside the folder that contains the lens:
+  scope/exclude patterns with `..`, absolute paths, drive letters, backslashes or
+  empty segments are rejected when the lens is parsed, `Lens.covers()` only
+  matches paths under the lens's folder, and `lens lint` reports in-scope
+  symlinks that resolve outside the folder.
+- Default scope (no `scope:` key) is the files directly in the lens's folder,
+  not its subfolders.
+- Lens files (`*.lens.md`) and lens caches (anything under a `.lenses/` directory) are
+  never part of any lens's scope.
+- The `.lens.md` suffix is defined once (`LENS_SUFFIX`); no other module
+  hard-codes it.
+
+## Both directions
+
+- A lens is selected for checking when the lens file itself changed, or when
+  any in-scope path changed. Renames count both the old and new path; deleted
+  files count too.
+
+## Fail closed
+
+- An agent answer that cannot be parsed, or that has an unknown verdict, is an
+  `error`, never a pass. A `pass` that lists any `error`-severity finding is
+  downgraded to `fail`. `lens check` exits non-zero unless every checked lens
+  passed.
+
+## Agents are read-only
+
+- The Claude backend gives the agent only Read, Grep and Glob (no Bash: even
+  "read-only" git subcommands accept `--output=<file>`), and never loads the
+  checked-out repo's project/local settings (hooks, plugins) or MCP servers,
+  since that code may come from an untrusted PR; the Codex backend runs
+  in the `read-only` sandbox. The generic `cmd:` backend is the caller's
+  responsibility and is documented as unsandboxed.
+- `lensmd check` writes into the working tree only the files named by
+  `--report`/`--summary`. Its pass cache lives in the git directory. `lensmd new`
+  and `lensmd copilot` are the only other commands that write working-tree
+  files. `lensmd copilot` only removes files it generated itself (recognised by
+  its marker comment).
+
+## Lens caches live in hidden git refs
+
+- Lens caches are never stored in any branch's tree. Each branch's cache is a
+  sparse, parentless snapshot commit at `refs/lensmd/cache/<branch>` on the
+  remote. Fetched copies live under `refs/lensmd/origin/`, and unpushed local
+  writes under `refs/lensmd/local/`.
+- Reads fall back per file: the branch's cache, then the base branch's. Within
+  a branch, local writes are preferred over fetched ones unless the fetched copy
+  is provably newer (computed at a descendant commit, per its banner). Pushes
+  never replace a provably newer server copy.
+- Caches are keyed by the remote branch name (the upstream of the local
+  branch), except that a branch tracking the base branch under a different
+  local name is keyed by its local name, so unmerged work is never written to
+  the base branch's cache.
+- Inside a snapshot, files are stored under `files/` (GitHub rejects
+  workflow-token pushes of trees with `.github/workflows/*` at the root).
+- Fetching never modifies `refs/lensmd/local/*`, so it can't discard unpushed
+  writes. It never prompts for credentials and is time-limited. During
+  `lensmd check` a failed fetch is only a warning; caches are hints, so an
+  unreachable remote never fails or blocks a check.
+- Whenever a cache is shown (prompt or `cache show`), it comes with its
+  freshness relative to the code being checked: current, N commits behind,
+  diverged, or commit unknown. It also lists the lens and in-scope files that
+  changed since the cache's commit.
+- Remote updates are compare-and-swap (`--force-with-lease`) with retries, and
+  overlay files rather than replacing the snapshot, so concurrent writers never
+  lose each other's files.
+- Only paths matching `<folder>/.lenses/<name>.cache.md` (no `..`) are ever
+  stored. Publishing from a report also requires each path to match the lens it
+  claims to belong to.
+- `cache drop` refuses protected branches (the base, `main`, `master`) and
+  keeps the cache of a branch that still exists unless forced.
+- Caches are written with a generated banner recording the commit they were
+  computed at. The banner is stripped before a cache is shown to an agent.
+- Finding kinds stay neutral where the evidence is: a disagreement with an
+  unchanged claim is `drift`, never attributed to one side; only a changed
+  lens yields `code-violates-lens`.

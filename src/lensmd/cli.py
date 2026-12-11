@@ -1,0 +1,585 @@
+"""`lens` command-line interface."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path, PurePosixPath
+
+from . import __version__, cache as lcache, git
+from .check import (Affected, Result, affected_lenses, build_prompt, deleted_lenses, render_cache,
+                    detect_agent, uncovered_changes, verify)
+from .core import (CACHE_SUFFIX, LENS_SUFFIX, META_DIR, Lens, LensError, find_lens_paths, fingerprint, load_lens,
+                   symlink_escapes)
+
+ICON = {"pass": "✅", "fail": "❌", "uncertain": "⚠️", "error": "💥", "cached": "♻️"}
+
+
+# --------------------------------------------------------------------------- #
+# Shared helpers
+# --------------------------------------------------------------------------- #
+
+
+class Ctx:
+    def __init__(self, args):
+        self.root = git.repo_root(Path(args.C or "."))
+        self.files = git.list_files(self.root)
+        self.errors: dict[str, str] = {}
+        self.lenses: list[Lens] = []
+        for p in find_lens_paths(self.files):
+            if not (self.root / p).is_file():
+                continue
+            try:
+                self.lenses.append(load_lens(self.root, p))
+            except (LensError, UnicodeDecodeError) as e:
+                self.errors[p] = str(e)
+
+    def select(self, names: list[str]) -> list[Lens]:
+        if not names:
+            return self.lenses
+        out = []
+        for n in names:
+            n = n.rstrip("/")
+            hits = [l for l in self.lenses if n in (l.path, l.name)
+                    or str((Path.cwd() / n).resolve()) == str((self.root / l.path).resolve())]
+            if not hits:
+                sys.exit(f"lens: no lens matches {n!r}")
+            out += hits
+        return out
+
+    @property
+    def branch(self) -> str | None:
+        return lcache.current_branch(self.root)
+
+    @property
+    def base(self) -> str:
+        return lcache.base_branch(self.root, self.remote)
+
+    remote = "origin"
+
+    def has_remote(self) -> bool:
+        return bool(git.run(self.root, "remote", check=False).split()) and \
+            self.remote in git.run(self.root, "remote").split()
+
+    def fetch_caches(self) -> None:
+        """Best effort: refresh remote caches without touching local writes."""
+        if not self.has_remote():
+            return
+        try:
+            lcache.fetch(self.root, self.remote, timeout=30)
+        except Exception as e:  # offline, no auth, ...: caches are only hints
+            print(f"note: could not fetch lens caches ({str(e).splitlines()[0][:120]})",
+                  file=sys.stderr)
+
+    def cache_for(self, lens: Lens):
+        return lcache.lookup(self.root, lens.cache_path, self.branch, self.base)
+
+    def pass_cache_path(self) -> Path:
+        return git.git_dir(self.root) / "lensmd-pass-cache.json"
+
+    def load_pass_cache(self) -> dict:
+        try:
+            return json.loads(self.pass_cache_path().read_text())
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def save_pass_cache(self, cache: dict) -> None:
+        self.pass_cache_path().write_text(json.dumps(cache, indent=1, sort_keys=True))
+
+
+def resolve_range(ctx: Ctx, args) -> tuple[str, str | None]:
+    base = args.base or git.default_base(ctx.root)
+    return base, args.head
+
+
+def add_range_args(p):
+    p.add_argument("--base", help="base ref (default: merge-base with origin's default branch)")
+    p.add_argument("--head", help="head ref (default: the working tree, incl. uncommitted changes)")
+
+
+def gh_escape(s: str) -> str:
+    return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+# --------------------------------------------------------------------------- #
+# Commands
+# --------------------------------------------------------------------------- #
+
+
+def cmd_list(ctx: Ctx, args) -> int:
+    if args.json:
+        print(json.dumps([{
+            "path": l.path, "name": l.name, "title": l.title, "scope": l.scope,
+            "exclude": l.exclude, "cache": l.cache_path,
+            "files": len(l.scope_files(ctx.files)),
+        } for l in ctx.lenses], indent=1))
+        return 0
+    for l in ctx.lenses:
+        n = len(l.scope_files(ctx.files))
+        print(f"{l.path}  [{', '.join(l.scope)}]  {n} file(s)  — {l.title}")
+    for p, e in ctx.errors.items():
+        print(f"{p}  INVALID: {e}")
+    if not ctx.lenses and not ctx.errors:
+        print(f"no *{LENS_SUFFIX} files found")
+    return 1 if ctx.errors else 0
+
+
+def cmd_scope(ctx: Ctx, args) -> int:
+    for l in ctx.select(args.lens):
+        if len(args.lens) != 1:
+            print(f"# {l.path}")
+        for f in l.scope_files(ctx.files):
+            print(f)
+    return 0
+
+
+def cmd_which(ctx: Ctx, args) -> int:
+    """Which lenses cover a given file? (Useful for agents before editing.)"""
+    for f in args.files:
+        rel = os.path.relpath(Path(f).resolve(), ctx.root).replace(os.sep, "/")
+        hits = [l.path for l in ctx.lenses if l.covers(rel)]
+        print(f"{rel}: {', '.join(hits) if hits else '(no lens)'}")
+    return 0
+
+
+def cmd_lint(ctx: Ctx, args) -> int:
+    problems = 0
+    for p, e in ctx.errors.items():
+        print(f"error: {p}: {e}")
+        problems += 1
+    for l in ctx.lenses:
+        for w in l.warnings:
+            print(f"warning: {l.path}: {w}")
+        if not l.scope_files(ctx.files):
+            print(f"warning: {l.path}: scope matches no files")
+        for f in symlink_escapes(ctx.root, l, ctx.files):
+            print(f"error: {l.path}: {f} is a symlink that resolves outside the lens folder")
+            problems += 1
+    if not problems:
+        print(f"ok: {len(ctx.lenses)} lens(es)")
+    return 1 if problems else 0
+
+
+def cmd_affected(ctx: Ctx, args) -> int:
+    base, head = resolve_range(ctx, args)
+    changes = git.changes(ctx.root, base, head)
+    aff = affected_lenses(ctx.lenses, changes)
+    if args.json:
+        print(json.dumps({
+            "base": base, "head": head,
+            "affected": [{"lens": a.lens.path, "lens_changed": a.lens_changed,
+                          "changed_files": a.changed_files} for a in aff],
+            "deleted_lenses": deleted_lenses(changes),
+            "uncovered": uncovered_changes(ctx.lenses, changes),
+        }, indent=1))
+        return 0
+    if not aff:
+        print("no lenses affected")
+    for a in aff:
+        print(f"{a.lens.path}: {'; '.join(a.reasons)}")
+        for f in a.changed_files:
+            print(f"    {f}")
+    for p in deleted_lenses(changes):
+        print(f"{p}: deleted")
+    if args.verbose:
+        for f in uncovered_changes(ctx.lenses, changes):
+            print(f"(no lens) {f}")
+    return 0
+
+
+def _targets(ctx: Ctx, args) -> tuple[list[tuple[Lens, Affected | None]], str | None, str | None]:
+    if args.all or args.lens:
+        return [(l, None) for l in ctx.select(args.lens)], None, None
+    base, head = resolve_range(ctx, args)
+    aff = affected_lenses(ctx.lenses, git.changes(ctx.root, base, head))
+    return [(a.lens, a) for a in aff], base, head
+
+
+def cmd_prompt(ctx: Ctx, args) -> int:
+    targets, base, head = _targets(ctx, args)
+    for i, (lens, a) in enumerate(targets):
+        if i:
+            print("\n" + "=" * 80 + "\n")
+        print(build_prompt(ctx.root, a, lens, ctx.files, base, head, ctx.cache_for(lens)))
+    return 0
+
+
+def cmd_check(ctx: Ctx, args) -> int:
+    if ctx.errors:
+        for p, e in ctx.errors.items():
+            print(f"error: {p}: {e}", file=sys.stderr)
+        return 2
+    targets, base, head = _targets(ctx, args)
+    if base:
+        for p in deleted_lenses(git.changes(ctx.root, base, head)):
+            # Removing a lens always "passes"; make it impossible to miss.
+            print(f"⚠️ {p}: lens DELETED in this change; its claims are no longer checked")
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                print(f"::warning title=lens deleted::{p} was deleted; its claims are no longer checked")
+    if not targets:
+        print("no lenses affected — nothing to check")
+        _write_reports(args, [])
+        return 0
+    try:
+        agent = args.agent or detect_agent()
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+    cache = ctx.load_pass_cache()
+    results: list[Result] = []
+    todo = []
+    for lens, a in targets:
+        fp = fingerprint(ctx.root, lens, ctx.files)
+        hit = cache.get(lens.path)
+        if not args.force and hit and hit.get("fingerprint") == fp and hit.get("verdict") == "pass":
+            results.append(Result(lens.path, "pass", f"cached pass ({hit.get('agent')}, unchanged since)"))
+            print(f"{ICON['cached']} {lens.path}: unchanged since last pass (use --force to re-check)")
+            continue
+        todo.append((lens, a, fp))
+
+    if todo and not args.offline:
+        ctx.fetch_caches()
+    head_commit = git.run(ctx.root, "rev-parse", head or "HEAD").strip()
+    print(f"checking {len(todo)} lens(es) with {agent}...", file=sys.stderr)
+
+    def work(item):
+        lens, a, fp = item
+        t0 = time.time()
+        prompt = build_prompt(ctx.root, a, lens, ctx.files, base, head, ctx.cache_for(lens))
+        r = verify(ctx.root, lens, prompt, agent, args.model, args.timeout)
+        return lens, fp, r, time.time() - t0
+
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        for lens, fp, r, dt in pool.map(work, todo):
+            results.append(r)
+            _print_result(r, dt, args.verbose)
+            if r.verdict == "pass":
+                cache[lens.path] = {"fingerprint": fp, "verdict": "pass", "agent": agent,
+                                    "checked_at": int(time.time())}
+            else:
+                cache.pop(lens.path, None)
+            if r.cache.strip() and r.verdict in ("pass", "fail"):
+                r.cache = render_cache(lens, r.cache, head_commit)
+                r.cache_path = lens.cache_path
+                if args.write_cache and ctx.branch:
+                    lcache.write_local(ctx.root, ctx.branch, {lens.cache_path: r.cache})
+                    print(f"   cache updated in {lcache.LOCAL_NS}{ctx.branch} "
+                          "(publish: lensmd cache push)")
+    ctx.save_pass_cache(cache)
+    _write_reports(args, results)
+
+    bad = [r for r in results if r.verdict != "pass"]
+    print(f"\n{len(results) - len(bad)}/{len(results)} lens(es) pass")
+    return 1 if bad else 0
+
+
+def _print_result(r: Result, dt: float, verbose: bool) -> None:
+    print(f"{ICON.get(r.verdict, '?')} {r.lens}: {r.verdict} ({dt:.0f}s) — {r.summary}")
+    for f in r.findings:
+        loc = f"{f.get('file')}:{f.get('line')}" if f.get("line") else (f.get("file") or "")
+        print(f"   [{f.get('severity')}/{f.get('kind')}] {loc}")
+        print(f"     claim: {f.get('claim')}")
+        print(f"     {f.get('explanation')}")
+        if f.get("suggestion"):
+            print(f"     suggestion: {f.get('suggestion')}")
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            level = "error" if f.get("severity") == "error" else "warning"
+            where = f"file={f['file']}" if f.get("file") else f"file={r.lens}"
+            if f.get("line"):
+                where += f",line={f['line']}"
+            msg = gh_escape(f"[{r.lens}] {f.get('claim')}: {f.get('explanation')}")
+            print(f"::{level} {where},title=lens {f.get('kind')}::{msg}")
+    if r.verdict == "error" and (verbose or os.environ.get("GITHUB_ACTIONS") == "true"):
+        print("   raw agent output (tail):\n" + r.raw[-3000:])
+
+
+def _write_reports(args, results: list[Result]) -> None:
+    if args.report:
+        Path(args.report).write_text(json.dumps([r.to_json() for r in results], indent=1))
+    summary = args.summary or os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as fh:
+            fh.write("## Lens check\n\n")
+            if not results:
+                fh.write("No lenses affected by this change.\n")
+            for r in results:
+                fh.write(f"### {ICON.get(r.verdict, '?')} `{r.lens}` — {r.verdict}\n\n{r.summary}\n\n")
+                for f in r.findings:
+                    loc = f"`{f.get('file')}:{f.get('line')}`" if f.get("file") else ""
+                    fh.write(f"- **{f.get('severity')} / {f.get('kind')}** {loc}\n"
+                             f"  - claim: {f.get('claim')}\n  - {f.get('explanation')}\n")
+                    if f.get("suggestion"):
+                        fh.write(f"  - suggestion: {f.get('suggestion')}\n")
+                if r.cache.strip():
+                    fh.write("\n<details><summary>Proposed lens cache update</summary>\n\n"
+                             f"```markdown\n{r.cache.strip()}\n```\n</details>\n\n")
+
+
+def cmd_status(ctx: Ctx, args) -> int:
+    cache = ctx.load_pass_cache()
+    for l in ctx.select(args.lens):
+        hit = cache.get(l.path)
+        if not hit:
+            state = "never checked"
+        elif hit["fingerprint"] == fingerprint(ctx.root, l, ctx.files):
+            state = f"fresh (passed with {hit.get('agent')} "
+            state += time.strftime("%Y-%m-%d %H:%M", time.localtime(hit.get("checked_at", 0))) + ")"
+        else:
+            state = "stale (lens or in-scope code changed since last pass)"
+        print(f"{l.path}: {state}")
+    return 0
+
+
+COPILOT_DIR = ".github/instructions"
+COPILOT_MARK = "<!-- generated by `lensmd copilot`"
+
+
+def copilot_files(ctx: Ctx) -> dict[str, str]:
+    """Path-specific Copilot instructions, one per lens (read by Copilot code
+    review and the Copilot coding agent)."""
+    out = {}
+    for l in ctx.lenses:
+        globs = ",".join(f"{l.folder}/{p}" if l.folder else p for p in l.scope)
+        excl = ", ".join(f"`{p}`" for p in l.exclude)
+        name = l.path[: -len(LENS_SUFFIX)].replace("/", "--")
+        out[f"{COPILOT_DIR}/lens--{name}.instructions.md"] = (
+            f'---\napplyTo: "{globs}"\n---\n\n'
+            f"{COPILOT_MARK} from {l.path}; do not edit, run `lensmd copilot` -->\n\n"
+            f"These files are governed by the lens `{l.path}`"
+            + (f" (except {excl}, relative to `{l.folder or '.'}`)" if excl else "")
+            + ". When reviewing or changing them, check the change against the lens"
+            " below. Flag any contradiction between the code and a claim as drift and"
+            " offer both resolutions (fix the code, or update the lens); a human decides."
+            " Flag claims that refer to renamed or removed things as lens-stale. If"
+            " intent changes, the lens must be updated in the same pull request.\n\n"
+            f"<lens path=\"{l.path}\">\n{l.text.strip()}\n</lens>\n"
+        )
+    return out
+
+
+def cmd_copilot(ctx: Ctx, args) -> int:
+    want = copilot_files(ctx)
+    existing = {
+        f for f in ctx.files
+        if f.startswith(COPILOT_DIR + "/lens--") and (ctx.root / f).is_file()
+        and (ctx.root / f).read_text().find(COPILOT_MARK) != -1
+    }
+    stale = [p for p in want if not (ctx.root / p).is_file()
+             or (ctx.root / p).read_text() != want[p]]
+    orphans = sorted(existing - set(want))
+    if args.check:
+        for p in stale:
+            print(f"out of date: {p}")
+        for p in orphans:
+            print(f"orphaned: {p}")
+        if stale or orphans:
+            print("run `lens copilot` and commit the result")
+            return 1
+        print(f"ok: {len(want)} Copilot instruction file(s) in sync")
+        return 0
+    for p in stale:
+        (ctx.root / p).parent.mkdir(parents=True, exist_ok=True)
+        (ctx.root / p).write_text(want[p])
+        print(f"wrote {p}")
+    for p in orphans:
+        (ctx.root / p).unlink()
+        print(f"removed {p}")
+    return 0
+
+
+def _caches_from_report(path: str) -> dict[str, str]:
+    files = {}
+    for r in json.loads(Path(path).read_text()):
+        cp, text = r.get("cache_path") or "", r.get("cache") or ""
+        lens = r.get("lens") or ""
+        if not text.strip() or r.get("verdict") not in ("pass", "fail"):
+            continue
+        name = PurePosixPath(lens).name[: -len(LENS_SUFFIX)] if lens.endswith(LENS_SUFFIX) else ""
+        parent = str(PurePosixPath(lens).parent)
+        expected = ("" if parent == "." else parent + "/") + f"{META_DIR}/{name}{CACHE_SUFFIX}"
+        if not name or cp != expected or not lcache.valid_cache_path(cp):
+            print(f"skipping suspicious cache entry {cp!r} for {lens!r}", file=sys.stderr)
+            continue
+        files[cp] = text
+    return files
+
+
+def cmd_cache(ctx: Ctx, args) -> int:
+    c, root, remote = args.cache_cmd, ctx.root, ctx.remote
+    try:
+        if c == "show":
+            if ctx.has_remote() and not lcache.is_setup(root, remote):
+                print("warning: lens caches are not set up in this clone; you may be seeing\n"
+                      "  stale or missing caches. Run `lensmd cache setup` once (then plain\n"
+                      "  `git fetch` keeps them current), or `lensmd cache pull` now.",
+                      file=sys.stderr)
+            for l in ctx.select(args.lens):
+                hit = ctx.cache_for(l)
+                print(f"# {l.path}: " + (f"from {hit[1]}" if hit else "no cache"))
+                if hit:
+                    st = lcache.staleness(root, hit[0], [l.path, *l.scope_files(ctx.files)])
+                    print(f"# {lcache.describe_staleness(st)}")
+                    print(hit[0])
+        elif c == "pull":
+            lcache.fetch(root, remote)
+            print("fetched lens caches")
+        elif c == "setup":
+            changed = lcache.setup(root, remote)
+            print("added fetch refspec" if changed else "already set up")
+            lcache.fetch(root, remote)
+        elif c == "push":
+            branch = args.branch or ctx.branch
+            if not branch:
+                sys.exit("lensmd: no branch (detached HEAD?); pass --branch")
+            if args.from_report:
+                files = _caches_from_report(args.from_report)
+                result = lcache.push_files(root, remote, branch, files) if files else "nothing to push"
+            else:
+                result = lcache.push_local(root, remote, branch)
+            print(f"{branch}: {result}")
+        elif c == "merge":
+            print(f"{args.src} -> {args.dst}: {lcache.merge(root, remote, args.src, args.dst)}")
+        elif c == "drop":
+            protected = {ctx.base, "main", "master"}
+            print(f"{args.branch}: {lcache.drop(root, remote, args.branch, protected, args.force)}")
+        elif c == "gc":
+            live = {l.cache_path for l in ctx.lenses}
+            for line in lcache.gc(root, remote, ctx.base, live, args.dry_run) or ["nothing to do"]:
+                print(line)
+    except lcache.CacheError as e:
+        print(f"lensmd: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+LENS_TEMPLATE = """\
+---
+scope: ["*"]          # files directly in this folder; use "**" for all subfolders
+# exclude: ["*_test.py"]
+---
+
+# {title}
+
+<!-- A lens holds falsifiable claims about the code in THIS folder, grouped by
+     one concern, plus why they matter. It is not a reviewer persona: write
+     "Card numbers never enter this folder; only Stripe pm_* tokens do", not
+     "Check for SQL injection and secret logging". -->
+
+- Claim one (and why it matters).
+- Claim two.
+"""
+
+
+def cmd_new(ctx: Ctx, args) -> int:
+    path = Path(args.path)
+    if not path.name.endswith(LENS_SUFFIX):
+        path = path.with_name(path.name + LENS_SUFFIX)
+    if path.exists():
+        sys.exit(f"lens: {path} already exists")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    title = args.title or path.name[: -len(LENS_SUFFIX)].replace("-", " ").capitalize()
+    path.write_text(LENS_TEMPLATE.format(title=title))
+    print(f"created {path}")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="lensmd", description=(
+        f"Lenses: natural-language claims (*{LENS_SUFFIX}) kept next to code and "
+        "verified by agents."))
+    ap.add_argument("--version", action="version", version=__version__)
+    ap.add_argument("-C", metavar="DIR", help="run as if started in DIR")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("list", help="list lenses and their scopes")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_list)
+
+    p = sub.add_parser("scope", help="print files in a lens's scope")
+    p.add_argument("lens", nargs="*")
+    p.set_defaults(fn=cmd_scope)
+
+    p = sub.add_parser("which", help="which lenses cover these files?")
+    p.add_argument("files", nargs="+")
+    p.set_defaults(fn=cmd_which)
+
+    p = sub.add_parser("lint", help="validate lens files and scopes (no agent)")
+    p.set_defaults(fn=cmd_lint)
+
+    p = sub.add_parser("affected", help="lenses affected by a diff (no agent)")
+    add_range_args(p)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("-v", "--verbose", action="store_true", help="also list uncovered changes")
+    p.set_defaults(fn=cmd_affected)
+
+    for name, fn, hlp in [("prompt", cmd_prompt, "print the verification prompt(s)"),
+                          ("check", cmd_check, "verify lenses with an agent")]:
+        p = sub.add_parser(name, help=hlp)
+        p.add_argument("lens", nargs="*", help="specific lenses (full audit, ignores diff)")
+        p.add_argument("--all", action="store_true", help="full audit of every lens")
+        add_range_args(p)
+        if name == "check":
+            p.add_argument("--agent", help="claude | codex | cmd:<command> (default: $LENS_AGENT or auto)")
+            p.add_argument("--model")
+            p.add_argument("-j", "--jobs", type=int, default=4)
+            p.add_argument("--timeout", type=int, default=900, help="seconds per lens")
+            p.add_argument("--force", action="store_true", help="ignore the local pass cache")
+            p.add_argument("--no-write-cache", dest="write_cache", action="store_false",
+                           help="don't record the agent's refreshed cache in the local cache ref")
+            p.add_argument("--offline", action="store_true", help="don't fetch remote lens caches")
+            p.add_argument("--report", help="write JSON results here")
+            p.add_argument("--summary", help="append a Markdown summary here (default: $GITHUB_STEP_SUMMARY)")
+            p.add_argument("-v", "--verbose", action="store_true")
+        p.set_defaults(fn=fn)
+
+    p = sub.add_parser("status", help="local cache: which lenses passed since their last change")
+    p.add_argument("lens", nargs="*")
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("copilot", help="generate .github/instructions/ from lenses for GitHub Copilot")
+    p.add_argument("--check", action="store_true", help="fail if generated files are out of date")
+    p.set_defaults(fn=cmd_copilot)
+
+    p = sub.add_parser("cache", help="per-branch lens caches (hidden git refs)")
+    csub = p.add_subparsers(dest="cache_cmd", required=True)
+    c = csub.add_parser("show", help="print the cache an agent would see for a lens")
+    c.add_argument("lens", nargs="*")
+    c = csub.add_parser("pull", help="fetch remote caches (never discards local writes)")
+    c = csub.add_parser("setup", help="make plain `git fetch` also fetch lens caches")
+    c = csub.add_parser("push", help="publish local cache writes for this branch")
+    c.add_argument("--branch", help="default: current branch")
+    c.add_argument("--from-report", metavar="JSON", help="publish caches from a `check --report` file (CI)")
+    c = csub.add_parser("merge", help="copy a merged branch's caches over its base's (CI)")
+    c.add_argument("--from", dest="src", required=True)
+    c.add_argument("--into", dest="dst", required=True)
+    c = csub.add_parser("drop", help="delete a branch's cache (refused while the branch exists)")
+    c.add_argument("branch")
+    c.add_argument("--force", action="store_true")
+    c = csub.add_parser("gc", help="drop caches of deleted branches; prune caches of deleted lenses")
+    c.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_cache)
+
+    p = sub.add_parser("new", help="scaffold a new lens file")
+    p.add_argument("path", help="e.g. src/billing/invariants (suffix added)")
+    p.add_argument("--title")
+    p.set_defaults(fn=cmd_new)
+
+    args = ap.parse_args(argv)
+    try:
+        ctx = Ctx(args)
+        return args.fn(ctx, args)
+    except git.GitError as e:
+        print(f"lens: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

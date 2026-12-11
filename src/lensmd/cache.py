@@ -1,0 +1,407 @@
+"""Per-branch lens caches stored in hidden git refs, outside every branch's history.
+
+Server:   refs/lensmd/cache/<branch>    one parentless snapshot commit per branch
+Fetched:  refs/lensmd/origin/<branch>   local copy of the server refs (overwritten on fetch)
+Local:    refs/lensmd/local/<branch>    unpushed local writes (never touched by fetch)
+
+Each snapshot holds only the cache files that branch wrote (sparse); reads fall
+back per file: local/<branch> → origin/<branch> → origin/<base>. A PR therefore
+starts from its base's cache and never fights other branches. On merge, the
+branch's files are copied over the base's ("PR cache wins") and the branch ref
+is deleted. Replaced snapshots become unreachable and are garbage-collected.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+from . import git
+
+REMOTE_NS = "refs/lensmd/cache/"
+ORIGIN_NS = "refs/lensmd/origin/"
+LOCAL_NS = "refs/lensmd/local/"
+FETCH_REFSPEC = f"+{REMOTE_NS}*:{ORIGIN_NS}*"
+CACHE_PATH_RE = re.compile(r"^(?:[^/]+/)*\.lenses/[a-z0-9][a-z0-9._-]*\.cache\.md$")
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+# Inside a snapshot every file lives under this prefix. GitHub refuses app tokens
+# (incl. the Actions GITHUB_TOKEN) that push trees containing .github/workflows/*
+# at the root, even to non-branch refs, and lenses can live in that folder.
+STORE_PREFIX = "files/"
+
+
+class CacheError(Exception):
+    pass
+
+
+def valid_cache_path(path: str) -> bool:
+    return bool(CACHE_PATH_RE.match(path)) and ".." not in path.split("/")
+
+
+# --------------------------------------------------------------------------- #
+# Branch context
+# --------------------------------------------------------------------------- #
+
+
+def current_branch(root: Path) -> str | None:
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return os.environ.get("GITHUB_HEAD_REF") or os.environ.get("GITHUB_REF_NAME") or None
+    # Prefer the upstream branch name: caches are keyed by the *remote* branch,
+    # which is what CI sees (a local `wip` tracking `origin/feature` is `feature`).
+    local = git.run(root, "symbolic-ref", "--short", "-q", "HEAD", check=False).strip() or None
+    up = git.run(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}",
+                 check=False).strip()
+    upstream = up.split("/", 1)[1] if "/" in up else None
+    # A feature branch created from origin/main tracks main; never key it as main.
+    if upstream and local and upstream != local and upstream == base_branch(root):
+        return local
+    return upstream or local
+
+
+def base_branch(root: Path, remote: str = "origin") -> str:
+    if os.environ.get("GITHUB_BASE_REF"):
+        return os.environ["GITHUB_BASE_REF"]
+    out = git.run(root, "symbolic-ref", "--short", "-q", f"refs/remotes/{remote}/HEAD",
+                  check=False).strip()
+    return out.split("/", 1)[1] if "/" in out else "main"
+
+
+# --------------------------------------------------------------------------- #
+# Snapshots
+# --------------------------------------------------------------------------- #
+
+
+def ref_sha(root: Path, ref: str) -> str | None:
+    out = git.run(root, "rev-parse", "--verify", "-q", ref + "^{commit}", check=False).strip()
+    return out or None
+
+
+def snapshot_files(root: Path, ref_or_sha: str | None) -> dict[str, str]:
+    if not ref_or_sha or not ref_sha(root, ref_or_sha):
+        return {}
+    names = git.run(root, "ls-tree", "-r", "-z", "--name-only", ref_or_sha).split("\0")
+    return {n[len(STORE_PREFIX):]: git.run(root, "cat-file", "-p", f"{ref_or_sha}:{n}")
+            for n in names if n.startswith(STORE_PREFIX)}
+
+
+def read_file(root: Path, ref: str, path: str) -> str | None:
+    if not ref_sha(root, ref):
+        return None
+    out = git.run(root, "cat-file", "-p", f"{ref}:{STORE_PREFIX}{path}", check=False)
+    return out if out else None
+
+
+def make_snapshot(root: Path, files: dict[str, str], message: str) -> str:
+    """Write a parentless commit containing exactly ``files``; return its sha."""
+    for p in files:
+        if not valid_cache_path(p):
+            raise CacheError(f"refusing to store {p!r}: not a .lenses/<name>.cache.md path")
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp, "index"))}
+        git.run(root, "read-tree", EMPTY_TREE, env=env)
+        for path, text in sorted(files.items()):
+            blob = git.run(root, "hash-object", "-w", "--stdin", input=text).strip()
+            git.run(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{STORE_PREFIX}{path}", env=env)
+        tree = git.run(root, "write-tree", env=env).strip()
+    # Fixed identity: snapshots are machine-made, and CI runners have no git identity.
+    ident = {"GIT_AUTHOR_NAME": "lensmd", "GIT_AUTHOR_EMAIL": "lensmd@users.noreply.github.com",
+             "GIT_COMMITTER_NAME": "lensmd", "GIT_COMMITTER_EMAIL": "lensmd@users.noreply.github.com"}
+    return git.run(root, "commit-tree", tree, "-m", message, env={**os.environ, **ident}).strip()
+
+
+# --------------------------------------------------------------------------- #
+# Freshness: newest wins, judged by the commit each cache was computed at
+# --------------------------------------------------------------------------- #
+
+BANNER_RE = re.compile(r"<!-- lensmd cache for \S+ @ ([0-9a-f]{7,40}):")
+
+
+def banner_commit(text: str | None) -> str | None:
+    m = BANNER_RE.match(text or "")
+    return m.group(1) if m else None
+
+
+def strictly_older(root: Path, text: str | None, than: str | None) -> bool:
+    """True only if ``text`` was provably computed at an ancestor of ``than``'s
+    commit. Unknown or diverged history is never "older" (callers keep their
+    preferred copy)."""
+    a, b = banner_commit(text), banner_commit(than)
+    if not a or not b:
+        return False
+    ra = git.run(root, "rev-parse", "-q", "--verify", a + "^{commit}", check=False).strip()
+    rb = git.run(root, "rev-parse", "-q", "--verify", b + "^{commit}", check=False).strip()
+    if not ra or not rb or ra == rb:
+        return False
+    return git.run_ok(root, "merge-base", "--is-ancestor", ra, rb)
+
+
+def _prefer(root: Path, first: tuple[str, str] | None, second: tuple[str, str] | None):
+    """``first`` wins unless ``second`` is strictly newer."""
+    if first and second and strictly_older(root, first[0], second[0]):
+        return second
+    return first or second
+
+
+def staleness(root: Path, text: str | None, paths: list[str]) -> dict:
+    """How does a cache relate to the code being checked (HEAD + working tree)?
+
+    status: current | behind | diverged | unknown-commit | no-commit
+    changed: which of ``paths`` differ between the cache's commit and now.
+    """
+    commit = banner_commit(text)
+    if not commit:
+        return {"commit": None, "status": "no-commit", "behind": None, "changed": None}
+    full = git.run(root, "rev-parse", "-q", "--verify", commit + "^{commit}", check=False).strip()
+    if not full:
+        return {"commit": commit, "status": "unknown-commit", "behind": None, "changed": None}
+    head = git.run(root, "rev-parse", "HEAD").strip()
+    changed = [p for p in git.run(root, "diff", "--name-only", full, "--", *paths).splitlines()
+               if p] if paths else []
+    if full == head:
+        status, behind = "current", 0
+    elif git.run_ok(root, "merge-base", "--is-ancestor", full, head):
+        status = "behind"
+        behind = int(git.run(root, "rev-list", "--count", f"{full}..{head}").strip())
+    else:
+        status, behind = "diverged", None
+    return {"commit": commit, "status": status, "behind": behind, "changed": changed}
+
+
+def describe_staleness(st: dict, max_files: int = 30) -> str:
+    c = st["commit"]
+    if st["status"] == "no-commit":
+        return "The cache does not record which commit it describes; treat every detail as unverified."
+    if st["status"] == "unknown-commit":
+        return (f"The cache describes commit {c}, which is not available locally "
+                "(unfetched or rewritten history); treat every detail as unverified.")
+    if st["status"] == "current":
+        head = f"The cache was computed at the current commit ({c})"
+    elif st["status"] == "behind":
+        head = f"The cache was computed at {c}, {st['behind']} commit(s) behind HEAD"
+    else:
+        head = (f"The cache was computed at {c}, which is not an ancestor of HEAD "
+                "(another branch, or history was rewritten)")
+    changed = st["changed"] or []
+    if not changed:
+        return head + "; no in-scope file or the lens has changed since."
+    listing = ", ".join(f"`{p}`" for p in changed[:max_files])
+    more = f" and {len(changed) - max_files} more" if len(changed) > max_files else ""
+    return (head + f". Changed since then (lens and in-scope files, incl. uncommitted): "
+            f"{listing}{more}. Locations in those files are the most likely to be stale.")
+
+
+# --------------------------------------------------------------------------- #
+# Reading (what an agent sees)
+# --------------------------------------------------------------------------- #
+
+
+def lookup(root: Path, path: str, branch: str | None, base: str) -> tuple[str, str] | None:
+    """Return (text, source ref) for one cache file: the branch's cache (local
+    writes vs. fetched, newest wins), else the base branch's (same rule)."""
+    def get(ref):
+        text = read_file(root, ref, path)
+        return (text, ref) if text is not None else None
+
+    for b in ([branch] if branch else []) + ([base] if base != branch else []):
+        hit = _prefer(root, get(LOCAL_NS + b), get(ORIGIN_NS + b))
+        if hit:
+            return hit
+    return None
+
+
+def write_local(root: Path, branch: str, files: dict[str, str]) -> str:
+    """Record local (unpushed) cache writes for ``branch``."""
+    ref = LOCAL_NS + branch
+    old = ref_sha(root, ref)
+    merged = {**snapshot_files(root, old), **files}
+    new = make_snapshot(root, merged, f"lensmd local cache for {branch}")
+    git.run(root, "update-ref", ref, new, *([old] if old else []))
+    return new
+
+
+# --------------------------------------------------------------------------- #
+# Remote operations
+# --------------------------------------------------------------------------- #
+
+
+NONINTERACTIVE = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never",
+                  "GIT_SSH_COMMAND": "ssh -o BatchMode=yes"}
+
+
+def fetch(root: Path, remote: str = "origin", timeout: float | None = 60) -> None:
+    """Refresh refs/lensmd/origin/* from the server. Never touches local writes,
+    never prompts for credentials, and gives up after ``timeout`` seconds."""
+    env = {**os.environ, **NONINTERACTIVE}
+    if "GIT_SSH_COMMAND" in os.environ:  # respect a user's own ssh command
+        env["GIT_SSH_COMMAND"] = os.environ["GIT_SSH_COMMAND"]
+    try:
+        git.run(root, "fetch", "-q", "--prune", "--no-tags", remote, FETCH_REFSPEC,
+                env=env, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise CacheError(f"fetching lens caches from {remote!r} timed out after {timeout}s") from e
+    except git.GitError as e:
+        raise CacheError(f"could not fetch lens caches from {remote!r}: "
+                         f"{str(e).splitlines()[-1][:200]}") from e
+
+
+def is_setup(root: Path, remote: str = "origin") -> bool:
+    return FETCH_REFSPEC in git.run(root, "config", "--get-all", f"remote.{remote}.fetch",
+                                    check=False).split()
+
+
+def setup(root: Path, remote: str = "origin") -> bool:
+    """Make plain `git fetch` also fetch lens caches. Returns True if it changed config."""
+    existing = git.run(root, "config", "--get-all", f"remote.{remote}.fetch", check=False).split()
+    if FETCH_REFSPEC in existing:
+        return False
+    git.run(root, "config", "--add", f"remote.{remote}.fetch", FETCH_REFSPEC)
+    return True
+
+
+def remote_sha(root: Path, remote: str, branch: str) -> str | None:
+    out = git.run(root, "ls-remote", remote, REMOTE_NS + branch).split()
+    return out[0] if out else None
+
+
+def remote_branches(root: Path, remote: str) -> set[str]:
+    out = git.run(root, "ls-remote", "--heads", remote)
+    return {line.split("\t", 1)[1][len("refs/heads/"):] for line in out.splitlines() if "\t" in line}
+
+
+def remote_cache_branches(root: Path, remote: str) -> dict[str, str]:
+    out = git.run(root, "ls-remote", remote, REMOTE_NS + "*")
+    refs = {}
+    for line in out.splitlines():
+        sha, ref = line.split("\t", 1)
+        refs[ref[len(REMOTE_NS):]] = sha
+    return refs
+
+
+def _fetch_one(root: Path, remote: str, branch: str, sha: str) -> None:
+    git.run(root, "fetch", "-q", "--no-tags", remote, f"+{REMOTE_NS}{branch}:{ORIGIN_NS}{branch}")
+    if ref_sha(root, ORIGIN_NS + branch) != sha:
+        raise CacheError("remote cache ref moved during fetch")
+
+
+def update_remote(root: Path, remote: str, branch: str, apply, message: str,
+                  retries: int = 6) -> str:
+    """Compare-and-swap loop: ``apply(current_files) -> new_files`` against the
+    server's snapshot for ``branch``. Returns 'unchanged', 'updated' or 'deleted'."""
+    ref = REMOTE_NS + branch
+    for attempt in range(retries):
+        old = remote_sha(root, remote, branch)
+        if old:
+            try:
+                _fetch_one(root, remote, branch, old)
+            except CacheError:
+                continue  # moved between ls-remote and fetch: retry
+        current = snapshot_files(root, old)
+        new_files = apply(dict(current))
+        if new_files == current:
+            return "unchanged"
+        lease = f"--force-with-lease={ref}:{old or ''}"
+        if not new_files:
+            proc_ok = _push(root, remote, lease, f":{ref}")
+            outcome = "deleted"
+        else:
+            new = make_snapshot(root, new_files, message)
+            proc_ok = _push(root, remote, lease, f"{new}:{ref}")
+            outcome = "updated"
+        if proc_ok:
+            if outcome == "updated":
+                git.run(root, "update-ref", ORIGIN_NS + branch, new)
+            else:
+                git.run(root, "update-ref", "-d", ORIGIN_NS + branch, check=False)
+            return outcome
+        time.sleep(min(2 ** attempt * 0.2, 5))  # lost a race: re-read and retry
+    raise CacheError(f"could not update {ref} after {retries} attempts (concurrent writers?)")
+
+
+def _push(root: Path, remote: str, lease: str, refspec: str) -> bool:
+    try:
+        git.run(root, "push", "-q", "--no-verify", lease, remote, refspec)
+        return True
+    except git.GitError as e:
+        if "stale info" in str(e):  # lost a compare-and-swap race: retry
+            return False
+        raise CacheError(f"push to {refspec.split(':')[-1]} failed: {e}") from e
+
+
+def push_files(root: Path, remote: str, branch: str, files: dict[str, str]) -> str:
+    """Overlay ``files`` onto the server snapshot for ``branch``. Ours wins,
+    except where the server's copy is provably newer (never regress)."""
+    for p in files:
+        if not valid_cache_path(p):
+            raise CacheError(f"refusing to push {p!r}")
+
+    def apply(cur):
+        keep = {k: v for k, v in files.items() if not strictly_older(root, v, cur.get(k))}
+        return {**cur, **keep}
+
+    return update_remote(root, remote, branch, apply, f"lensmd cache for {branch}")
+
+
+def push_local(root: Path, remote: str, branch: str) -> str:
+    """Publish local writes for ``branch``, then clear them."""
+    ref = LOCAL_NS + branch
+    files = snapshot_files(root, ref)
+    if not files:
+        return "nothing to push"
+    result = push_files(root, remote, branch, files)
+    git.run(root, "update-ref", "-d", ref)
+    return result
+
+
+def merge(root: Path, remote: str, src: str, dst: str) -> str:
+    """PR merged: copy the PR branch's cache files over the base's (PR wins)."""
+    if src == dst:
+        raise CacheError("source and destination branch are the same")
+    sha = remote_sha(root, remote, src)
+    if not sha:
+        return "nothing to merge"
+    _fetch_one(root, remote, src, sha)
+    files = snapshot_files(root, sha)
+    return update_remote(root, remote, dst, lambda cur: {**cur, **files},
+                         f"lensmd cache for {dst} (merged from {src})")
+
+
+def drop(root: Path, remote: str, branch: str, protected: set[str], force: bool = False) -> str:
+    """Delete a branch's cache ref. Refuses protected branches and live branches."""
+    if branch in protected:
+        raise CacheError(f"refusing to drop the cache of protected branch {branch!r}")
+    if not force and branch in remote_branches(root, remote):
+        return f"kept: branch {branch!r} still exists (gc removes it once the branch is gone)"
+    return update_remote(root, remote, branch, lambda cur: {}, "")
+
+
+def gc(root: Path, remote: str, base: str, live_cache_paths: set[str],
+       dry_run: bool = False) -> list[str]:
+    """Drop caches of branches that no longer exist; prune base entries for lenses
+    that no longer exist."""
+    actions = []
+    branches = remote_branches(root, remote)
+    for b in sorted(remote_cache_branches(root, remote)):
+        if b != base and b not in branches:
+            actions.append(f"drop cache of deleted branch {b}")
+            if not dry_run:
+                update_remote(root, remote, b, lambda cur: {}, "")
+
+    pruned: list[str] = []
+
+    def prune(cur):
+        pruned[:] = sorted(set(cur) - live_cache_paths)  # reset on every retry
+        return {k: v for k, v in cur.items() if k in live_cache_paths}
+
+    if dry_run:
+        sha = remote_sha(root, remote, base)
+        if sha:
+            _fetch_one(root, remote, base, sha)
+            prune(snapshot_files(root, sha))
+    else:
+        update_remote(root, remote, base, prune, f"lensmd cache for {base} (gc)")
+    actions += [f"prune {base}: {p} (lens no longer exists)" for p in pruned]
+    return actions

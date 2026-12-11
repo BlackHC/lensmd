@@ -1,0 +1,88 @@
+# Presubmit setup
+
+`.github/workflows/lenses.yml` has two jobs.
+
+| Job | Secrets | What it does |
+|-----|---------|--------------|
+| `lint` | none | unit tests, `lensmd lint`, `lensmd copilot --check`, `lensmd affected` |
+| `check` | agent credentials | `lensmd check --base <base.sha> --head <head.sha>` with Claude Code, only for the affected lenses |
+| `cache` | none; `contents: write` | publishes the refreshed lens caches to `refs/lensmd/cache/<PR branch>`. Same-repo PRs only, non-fatal, **not** a required check |
+
+`.github/workflows/lensmd-cache.yml` runs the cache lifecycle (no secrets, no agent):
+- a merged PR's caches are copied over the base's
+- a branch's cache is dropped once the branch is gone
+- a weekly `lensmd cache gc` cleans up
+
+## Enable the agent check
+
+Add **one** of these repository secrets:
+
+```bash
+# API key (billed per token)
+gh secret set ANTHROPIC_API_KEY
+
+# or a long-lived token for a Claude subscription
+claude setup-token          # prints a token
+gh secret set CLAUDE_CODE_OAUTH_TOKEN
+```
+
+Without a secret, the `check` job fails with an explicit error instead of
+passing silently. Then make `lint` and `check` **required status checks** (require both: if `lint` fails, `check` is skipped, and a skipped required check counts as passing) in the
+branch protection rules or ruleset for `main`.
+
+## Safety model
+
+**Trust boundary: push access.** On `pull_request`, a branch in this repository
+supplies its own copy of `lenses.yml`, so anyone who can push a branch can
+already run code with the repository's secrets. That is true of any GitHub
+workflow and is not specific to lenses. Fork PRs never receive secrets, so
+their `check` job fails with the "no credentials" error. Maintainers can run
+the check locally instead (`lensmd check --base origin/main`).
+
+Within that boundary, the workflow adds defence in depth:
+
+- It triggers on `pull_request` only, never `pull_request_target`, with
+  `contents: read`.
+- The `check` job runs the `lensmd` tool from the PR's **base** commit, not the
+  PR's copy.
+- The agent only *reads* the PR's files: Claude gets Read, Grep and Glob, with
+  no shell. It also ignores the checkout's project settings and MCP config
+  (`--setting-sources user --strict-mcp-config`), so hooks added in a PR don't
+  run. The lens checker's own presubmit lens found this hole.
+- **Prompt injection remains possible.** The PR author controls the code and
+  lens caches that the agent reads. Read-only tools limit the damage to a wrong
+  verdict, and human review of the PR is still required.
+- Results go to the job summary (including the proposed lens cache) and to a
+  `lens-report.json` artifact. GitHub annotations point at file:line. CI never
+  pushes commits to branches. The only writes are lens-cache refs
+  (`refs/lensmd/cache/*`), made from jobs without secrets.
+
+## Local equivalent
+
+```bash
+uv run lensmd check                    # vs. merge-base with origin/main, incl. uncommitted
+uv run lensmd check --agent codex      # use Codex instead (read-only sandbox)
+uv run lensmd check --all --force      # full audit of every lens
+uv run lensmd prompt <lens>            # print the exact prompt, for any other agent
+```
+
+## GitHub Copilot
+
+Copilot has no headless CLI-style gate in this setup yet, so it gets lenses
+through **path-specific custom instructions**:
+
+```bash
+uv run lensmd copilot          # writes .github/instructions/lens--*.instructions.md
+```
+
+Each generated file has an `applyTo` glob built from the lens's scope and
+contains the lens text. GitHub Copilot code review and the Copilot coding agent
+load these automatically for matching files. To get Copilot reviews on every
+PR, enable "Automatically request Copilot code review" in a ruleset. This is
+**advisory**: Copilot comments, it doesn't gate. The `lint` job enforces that
+the generated files stay in sync with the lenses (`lensmd copilot --check`).
+
+To use the Copilot CLI (or any other agent) as the gate instead,
+`--agent 'cmd:<command>'` sends the prompt on stdin and parses the JSON
+verdict from stdout. This backend is **unsandboxed and untested with Copilot**;
+treat it as a starting point.
