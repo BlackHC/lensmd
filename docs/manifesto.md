@@ -24,11 +24,11 @@ Part I argued that cheap code generation will not make software disposable, beca
 
 That leaves the constructive question Part I mostly glossed over: If AI agents are going to do most of the editing, **what has to reside inside a codebase so agents can change it without breaking rules nobody thought to encode?**
 
-> **TL;DR.** A coding agent only knows what is in its weights and what is in its context, which in practice means the repository (hopefully). Any domain rule, invariant, or historical rationale sitting only in Slack, Jira, or a senior engineer's head might as well not exist. That points toward what I call the **maximal repository** thesis, the inverse of ephemeral software: everything needed to modify a system safely belongs in the repository, close to the code, *provided it is local and continuously checked so it does not rot*. Today we have enforced executable checks (types, linters, tests) and expressive unchecked prose (docs, comments, `AGENTS.md`), with a gap where cross-cutting rules and rationale would be. Cheap agentic reading lets us establish consistency for a part of that gap. Below, I introduce **lenses** (`*.lens.md`): small, folder-local files of falsifiable natural-language claims verified against code on every pull request in both directions, paired with an agent-owned **lens cache** (stored per branch in hidden git refs outside branch history) that preserves codebase navigation across sessions without becoming a source of truth. Lenses are double-entry bookkeeping for intent.
+> **TL;DR.** A coding agent only knows what is in its weights and what is in its context, which in practice means the repository (hopefully). Any domain rule, invariant, or historical rationale sitting only in Slack, Jira, or a senior engineer's head might as well not exist. That points toward what I call the **maximal repository** thesis, the inverse of ephemeral software: everything needed to modify a system safely belongs in the repository, close to the code, *provided it is local, minimal, and continuously checked so it stays readable to humans and does not rot*. Today we have enforced executable checks (types, linters, tests) and expressive unchecked prose (docs, comments, `AGENTS.md`), with a gap where cross-cutting rules and rationale would be. Cheap agentic reading lets us establish consistency for a part of that gap. Below, I introduce **lenses** (`*.lens.md`): small, folder-local files of falsifiable natural-language claims verified against code on every pull request in both directions, paired with an agent-owned **lens cache** (stored per branch in hidden git refs outside branch history) that preserves codebase navigation across sessions without becoming a source of truth. Lenses are double-entry bookkeeping for intent.
 
 
 
-## The Repository Is Everything
+## The Repository Is (Should Be) Everything
 
 A coding agent working on your system has two sources of information: pretraining and context.
 
@@ -38,16 +38,16 @@ Human teams get away with leaving most of this out of Git (even though they shou
 
 The ephemeral software hypothesis gets the direction of change backwards here. As agents take on more implementation work, **the value of institutional knowledge grows with how close it sits to the code and how confident we can be that it is still true.** Rather than throwing the codebase away and regenerating from prompts, we should put *more* into the repository: explicit invariants, business rationale, architectural constraints, and maps of where subtle behavior lives, versioned and reviewed in the same pull requests as the code.
 
-This also goes against adding connectors that give agents access to everything outside of the repo. *That might be useful short term but long term you are setting yourself up to **lose***:
+This also goes against adding connectors that give agents access to everything outside of the repo. *That might be useful short term, but long term connectors fail one way or another: today they might feed agents contradictory threads and fragile context; and if they work too well, you are still setting yourself up to **lose***:
 
 > [!note]  
 >LLMs can read about 10000x faster than a human aka you dear reader, and they can keep 1000x more context as well. If you make all your Slack channels, Jira, Google Docs, and meeting notes available to your coding agents, then they soon will have more situational awareness than you, and before you realize, you will (have to) trust them more than yourself and be disempowered. The only way around that is to force all context to reside in the repository and as compressed but readable as possible with sufficient comments and citations, such that we can preserve our situational awareness.
 
 Call this the **maximal repository** position: *everything an engineer (human or AI) needs to change a system safely belongs in the repository, in a form that is **local**, **checked**, and **minimal**.*
 
-Without those three constraints, "put everything in the repo" just produces sprawling markdown directories that go stale and burn context tokens on every unrelated task. For a maximal repository to help agents instead of misleading them, prose in the repo needs a verification loop.
+Without those three constraints, "put everything in the repo" just produces sprawling markdown directories that go stale, burn context tokens on unrelated tasks, and become too noisy for humans to read. Minimal keeps the prose legible enough for our more limited situational awareness as humans; locality scopes it;and continuous checking keeps it from turning into misinformation.
 
-## Docs Usually Rot, Tests Don't
+## Docs vs Tests
 
 The artifacts we keep next to code split along two dimensions: **what they can express**, and **whether anything checks that they stay true**.
 
@@ -69,7 +69,7 @@ Until recently, we lived with this gap because the only way to check prose claim
 
 ## Lenses: Double-Entry Bookkeeping for Intent
 
-A **lens** is a short Markdown file (`<name>.lens.md`) of *falsifiable* claims about the code in its own folder. Unlike a review prompt ("check for SQL injection"), a lens states specific properties of *this* code ("only Stripe `pm_*` tokens enter this folder; raw card numbers never reach it", "SQL prompts are injection-safe") along with why they exist. Here is [`examples/bookshop/pricing.lens.md`](../examples/bookshop/pricing.lens.md) from the prototype repo:
+A **lens** is a short Markdown file (`<name>.lens.md`) of *falsifiable* claims about the code in its own folder. Unlike a review prompt ("check for SQL injection"), a lens states specific properties of *this* code ("only Stripe `pm_*` tokens enter this folder; raw card numbers never reach it", "SQL queries are injection-safe") along with why they exist. Here is [`examples/bookshop/pricing.lens.md`](../examples/bookshop/pricing.lens.md) from the prototype repo:
 
 ```markdown
 ---
@@ -172,7 +172,7 @@ This avoids introducing a third source of truth because the three artifacts have
 - **Lenses** state *intent* (what claims must hold, and why).
 - **The lens cache** stores *hints* (where to look first).
 
-Because caches are hints rather than intent, they skip PR review on purpose (anything that needs human sign-off belongs in the lens itself). Each cached file records the commit it was computed at. When checking, `lensmd` strips the banner, computes how stale the cache is relative to the code being checked (current, *N* commits behind, or diverged) along with which in-scope files have changed since, and tells the agent to re-verify every claim against actual source files. If a refactor moves a function and leaves the cache outdated, the penalty is a cache miss (a few extra file reads and a refreshed cache) rather than a missed violation.
+Because caches hold only navigation hints (pointing to claims already stated in the human-readable lens) rather than new intent, they skip PR review on purpose without hiding rules from humans (and you can always inspect them with `lensmd cache show`). Anything that needs human sign-off belongs in the lens itself. Each cached file records the commit it was computed at. When checking, `lensmd` strips the banner, computes how stale the cache is relative to the code being checked (current, *N* commits behind, or diverged) along with which in-scope files have changed since, and tells the agent to re-verify every claim against actual source files. If a refactor moves a function and leaves the cache outdated, the penalty is a cache miss (a few extra file reads and a refreshed cache) rather than a missed violation.
 
 ### 3. Disagreement Is the Product
 
@@ -180,7 +180,7 @@ Once an LLM is already running in CI, the obvious question is: *"Why fail the bu
 
 Because double-entry bookkeeping only works if you do not automatically copy one ledger over the other whenever they disagree. If a change accidentally introduces discount stacking and CI rewrites `pricing.lens.md` to say *"discounts stack,"* you have automated documentation rot and disguised a bug as an intentional spec update.
 
-A lens check outputs a **decision** rather than an automatic edit: fix the code, or update the lens in the same PR. From an active-learning perspective, human engineering judgment is the scarce oracle; maintaining two representations and querying the human specifically where they disagree focuses review effort on the changes where intent is genuinely in question. That decision is the "discovering correct behavior" bottleneck from Part I, surfaced during code review while the author still has the problem loaded in memory.
+A lens check failure should trigger a **decision**: fix the code, or update the lens in the same PR. Human attention is scarce, and maintaining two representations and querying the human specifically where they disagree focuses review effort on the changes where intent is in question. This keeps humans in the loop and avoids rubber-stamping an agent with more context than they have.
 
 ## What Changes in Practice
 
@@ -188,8 +188,8 @@ Back to the multi-currency payment example from the start. In a lensed codebase,
 
 More generally, adding lenses changes a few everyday workflows:
 
-- **Separating policy review from implementation review.** Reviewing a 400-line agent-generated PR usually forces a reviewer to reverse-engineer *what behavioral rule changed* from low-level diffs while simultaneously checking implementation quality. With lenses, intended rule changes appear as a short prose diff in `*.lens.md` that a tech lead, product manager, or finance owner can read in seconds. You can also work lens-first: edit `pricing.lens.md`, let a coding agent update the code and tests until `lensmd check` and `pytest` pass, and then review the code knowing up front what invariant it is meant to satisfy.
-- **Agents read constraints before editing.** Via a shared agent skill (`SKILL.md` for Claude Code and Codex) and generated path-specific instructions (`lensmd copilot` exports lenses to `.github/instructions/`), an editing agent runs `lensmd which <file>` and reads covering lenses and caches before modifying a directory.
+- **Separating policy review from implementation review.** Reviewing a 400-line agent-generated PR usually forces a reviewer to reverse-engineer *what behavioral rule changed* from low-level diffs while simultaneously checking implementation quality. With lenses, intended rule changes appear as a short prose diff in `*.lens.md` that a tech lead, product manager, or finance owner can read in seconds, preserving human situational awareness even as agents write more of the code. You can also work lens-first: edit `pricing.lens.md`, let a coding agent update the code and tests until `lensmd check` and `pytest` pass, and then review the code knowing up front what invariant it is meant to satisfy.
+- **Agents read constraints before editing.** Using the `SKILL.md` workflow or exported Copilot instructions above, an editing agent runs `lensmd which <file>` and reads covering lenses and caches before modifying a directory.
 - **Auditability as a byproduct.** Part I noted that `"we ran this prompt"` fails basic audit requirements. In a lensed repository, *"when did we decide refunds round down, and who signed off?"* is answered by `git log -p pricing.lens.md`, linked to the exact PR and review as the implementation.
 - **Faster onboarding.** A new engineer on the team, or a fresh agent session, gets a short per-folder summary of non-obvious rules and rationale that was verified against the code on the last green commit.
 
@@ -221,12 +221,12 @@ Part I listed concrete empirical outcomes that would make me update toward ephem
 3. **Cache economics.** Measure tokens, tool calls, and wall-clock time per check with and without lens caches as codebases evolve. If caches do not meaningfully cut check cost (or worse, if slightly stale caches bias agents into missing violations they would have caught reading cold), the cache layer should be dropped even if lenses stay.
 4. **Workflow effects.** Track whether reviewers actually read `*.lens.md` diffs first, and whether coding agents that read covering lenses beforehand produce fewer rule-breaking PRs, or whether teams treat lenses as bureaucratic ceremony after the fact.
 
-If precision is too low, caches don't reduce cost, or future agents reliably infer institutional constraints straight from commit history and issue trackers without needing them distilled next to the code, then `lensmd` is either the wrong abstraction or unnecessary, and I'll drop it.
+If precision is too low, caches don't reduce cost, or future agents reliably infer institutional constraints from code and commit history while still surfacing them legibly enough that humans don't lose situational awareness, then `lensmd` is either the wrong abstraction or unnecessary, and I'll drop it.
 
 ## Conclusion
 
 The ephemeral software thesis predicts that as code gets cheap to generate, repositories will thin out into minimal prompts above disposable implementations.
 
-Working with coding agents pushes the other way. Because an agent only sees its weights and its context, undocumented knowledge outside the repo disappears, and unchecked prose inside the repo rots into misinformation. Keeping a codebase malleable (for agents and for the humans reviewing them) means keeping more explicit intent, rationale, and structure right next to the code, scoped locally so context stays small and checked on every change so it stays true.
+Working with coding agents pushes the other way. Because an agent only sees its weights and its context, undocumented knowledge outside the repo disappears, unchecked prose inside the repo rots into misinformation, and letting agents mine everything outside the repo leaves humans behind. Keeping a codebase malleable (and keeping humans in control of it) means keeping explicit intent, rationale, and structure right next to the code: local so context stays small, minimal so humans can still read it, and checked on every change so it stays true.
 
 Code generation is cheap now; keeping intent and implementation aligned across months of edits is not. [`lensmd`](https://github.com/BlackHC/lensmd) is a small, practical attempt to make that alignment checkable in ordinary Git workflows, using plain Markdown files and the agents teams already run.
