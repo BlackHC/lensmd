@@ -4,12 +4,20 @@
 agents on every pull request.**
 
 ```
+src/lensmd/
+  check.py
+  invariants.lens.md       ← "Verification agents are strictly read-only (no shell, no repo hooks)."
+
+.github/workflows/
+  lenses.yml
+  presubmit.lens.md        ← "No pull_request_target; branch names reach shell only via env vars."
+
 examples/bookshop/
   pricing.py
   pricing.lens.md          ← "Discounts never stack: only the single largest applies."
 ```
 
-Change `max(candidates)` to `sum(candidates)` and the presubmit fails (real Codex output):
+In the minimal toy example (`examples/bookshop/pricing.py`), changing `max(candidates)` to `sum(candidates)` leaves separate unit tests green while presubmit fails (real Codex output):
 
 ```
 ❌ examples/bookshop/pricing.lens.md: fail (27s) — The changed discount selection now adds all applicable
@@ -25,8 +33,22 @@ The agent can't know whether that's a bug or an unrecorded rule change, so it re
 and offers both fixes. Edit the lens to say the member discount is 12% while the code says 10%, and the
 direction is known: `code-violates-lens` at `pricing.py:7`, so the code must catch up.
 
-**Why:** agents only know what's in the repository. Tests are checked but only capture
-executable intent. Docs capture intent but rot. Lenses are the checked middle ground.
+**Where lenses earn their keep (beyond toy arithmetic):** simple domain math belongs in types and
+property tests too. Lenses pay off on semantic and negative invariants that are hard to anticipate
+in unit tests. When this repo first dogfooded [`src/lensmd/invariants.lens.md`](src/lensmd/invariants.lens.md)
+against itself, all unit tests were green, yet the "agents are read-only" claim immediately caught
+two real sandboxing holes:
+- Allowing a narrow `git diff` shell prefix still let an agent overwrite arbitrary files via `git diff --output=<file>`.
+- Running `claude -p` in a checked-out PR branch would have loaded untrusted hooks and MCP servers from `.claude/settings.json`.
+
+Similarly, [`.github/workflows/presubmit.lens.md`](.github/workflows/presubmit.lens.md) checks workflow
+security properties (`pull_request_target` is forbidden, secrets never reach untrusted jobs, branch
+names only enter shell scripts via env vars) directly against the YAML files.
+
+**Why:** rules left in Slack or Jira are unversioned and noisy even when agents can search them,
+while unchecked docs in the repo rot into misinformation. Deterministic checks belong in types,
+linters, and tests first; lenses cover the semantic gap and force intent changes into small,
+high-priority `*.lens.md` diffs for human review.
 See [docs/manifesto.md](docs/manifesto.md), the draft Part II of
 [The Flawed Ephemeral Software Hypothesis](https://www.blackhc.net/essays/future_of_software/).
 
@@ -91,8 +113,7 @@ to update lenses only for intended behaviour changes, and to run `lensmd check` 
 
 ## Status
 
-v0 prototype. The repo dogfoods itself: `src/lensmd/invariants.lens.md` and
-`.github/workflows/presubmit.lens.md`. The first self-checks found real issues in the tool:
-"read-only" `git diff` can write files via `--output=`, and `claude -p` would have loaded hooks
-from the checked-out `.claude/settings.json`. Both are fixed, and each fix is now a claim in a lens.
+v0 prototype, dogfooded on this repository via [`src/lensmd/invariants.lens.md`](src/lensmd/invariants.lens.md)
+and [`.github/workflows/presubmit.lens.md`](.github/workflows/presubmit.lens.md). Both sandboxing fixes
+from the initial self-checks above are now explicit claims in `invariants.lens.md`.
 (The trust boundary for CI is still push access; see [docs/ci.md](docs/ci.md).)
