@@ -2,7 +2,7 @@
 
 *Why agentic coding increases the value of persisted intent, and how to keep prose rules and code from drifting apart*
 
-*Draft of Part II of ["The Flawed Ephemeral Software Hypothesis"](https://www.blackhc.net/essays/future_of_software/). Accompanying prototype:* [`lensmd`](https://github.com/BlackHC/lensmd)*.*
+*Part II of ["The Flawed Ephemeral Software Hypothesis"](https://www.blackhc.net/essays/future_of_software/). Accompanying prototype:* [`lensmd`](https://github.com/BlackHC/lensmd)*.*
 
 > **TL;DR.** Information trapped in Slack or Jira is unversioned and noisy even when agents can search it, while unchecked docs inside a repo rot into misinformation. Instead of treating software as disposable, we should keep repositories **self-contained**: put intent, invariants, and rationale next to the code, kept *local*, *minimal*, and *continuously checked*. In this post, I introduce **lenses** (`*.lens.md`): small, folder-local files of falsifiable claims checked bidirectionally against code on every PR by a read-only agent, failing when there are inconsistencies so a human reviewer decides whether to update the intent or fix the code.
 

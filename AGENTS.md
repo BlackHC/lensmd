@@ -10,7 +10,7 @@ in their folder. CI verifies them with an agent on every pull request. Read
 - `src/lensmd/`: the `lensmd` CLI (alias `lens`). Python ≥ 3.10, standard library only. Its own
   invariants are in `src/lensmd/invariants.lens.md`.
 - `examples/bookshop/`: a small demo project with two lenses.
-- `docs/`: spec, naming, CI setup, and the motivation essay draft.
+- `docs/`: spec, naming, CI setup, and the motivation essay (`manifesto.md`).
 - `.github/workflows/lenses.yml`: the presubmit. Its safety rules live in
   `.github/workflows/presubmit.lens.md`.
 

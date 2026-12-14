@@ -1,5 +1,9 @@
 # lensmd
 
+[![Essay: Keep It in the Repo](https://img.shields.io/badge/Essay-Keep%20It%20in%20the%20Repo-0969da)](https://blackhc.github.io/lensmd/)
+[![lenses CI](https://github.com/BlackHC/lensmd/actions/workflows/lenses.yml/badge.svg)](https://github.com/BlackHC/lensmd/actions/workflows/lenses.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-%E2%89%A53.10-blue)](pyproject.toml)
+
 **`*.lens.md`: folder-local files of falsifiable claims that live next to the code, checked by
 agents on every pull request.**
 
@@ -49,7 +53,7 @@ via env vars) directly against the YAML files.
 **Why:** context left in Slack or Jira is unversioned and noisy even when agents can search it,
 while unchecked docs in the repo rot. Put deterministic checks in types, linters, and tests first;
 use lenses for the semantic gap and to surface intent changes as small `*.lens.md` diffs for human
-review. See [docs/manifesto.md](docs/manifesto.md), the draft Part II of
+review. See [Keep It in the Repo](https://blackhc.github.io/lensmd/) ([`docs/manifesto.md`](docs/manifesto.md)), Part II of
 [The Flawed Ephemeral Software Hypothesis](https://www.blackhc.net/essays/future_of_software/).
 
 ## Concepts

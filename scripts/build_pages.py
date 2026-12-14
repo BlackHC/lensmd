@@ -105,9 +105,7 @@ def extract_front_header(md: str) -> tuple[str, str, str, str]:
 
     idx = skip_blank(idx)
     byline_md = ""
-    if idx < len(lines) and lines[idx].startswith("*Draft") or (
-        idx < len(lines) and lines[idx].startswith("*") and "[" in lines[idx]
-    ):
+    if idx < len(lines) and lines[idx].startswith("*") and "[" in lines[idx]:
         byline_md = lines[idx].strip()
         idx += 1
 
