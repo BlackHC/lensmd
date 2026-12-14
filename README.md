@@ -17,7 +17,8 @@ examples/bookshop/
   pricing.lens.md          ← "Discounts never stack: only the single largest applies."
 ```
 
-In the minimal toy example (`examples/bookshop/pricing.py`), changing `max(candidates)` to `sum(candidates)` leaves separate unit tests green while presubmit fails (real Codex output):
+In the toy example (`examples/bookshop/pricing.py`), changing `max(candidates)` to `sum(candidates)`
+leaves separate unit tests green while presubmit fails (real Codex output):
 
 ```
 ❌ examples/bookshop/pricing.lens.md: fail (27s) — The changed discount selection now adds all applicable
@@ -33,23 +34,22 @@ The agent can't know whether that's a bug or an unrecorded rule change, so it re
 and offers both fixes. Edit the lens to say the member discount is 12% while the code says 10%, and the
 direction is known: `code-violates-lens` at `pricing.py:7`, so the code must catch up.
 
-**Where lenses earn their keep (beyond toy arithmetic):** simple domain math belongs in types and
-property tests too. Lenses pay off on semantic and negative invariants that are hard to anticipate
-in unit tests. When this repo first dogfooded [`src/lensmd/invariants.lens.md`](src/lensmd/invariants.lens.md)
-against itself, all unit tests were green, yet the "agents are read-only" claim immediately caught
-two real sandboxing holes:
-- Allowing a narrow `git diff` shell prefix still let an agent overwrite arbitrary files via `git diff --output=<file>`.
-- Running `claude -p` in a checked-out PR branch would have loaded untrusted hooks and MCP servers from `.claude/settings.json`.
+**Beyond toy examples:** simple math rules belong in types and property tests too. Lenses are most
+useful for semantic and negative invariants that are hard to anticipate in unit tests. On the first
+self-checks of [`src/lensmd/invariants.lens.md`](src/lensmd/invariants.lens.md), all unit tests were
+green, yet the "agents are read-only" claim caught two real sandboxing holes:
+
+- Allowing a narrow `git diff` shell prefix still let an agent overwrite files via `git diff --output=<file>`.
+- Running `claude -p` in a checked-out PR branch would have loaded hooks and MCP servers from `.claude/settings.json`.
 
 Similarly, [`.github/workflows/presubmit.lens.md`](.github/workflows/presubmit.lens.md) checks workflow
-security properties (`pull_request_target` is forbidden, secrets never reach untrusted jobs, branch
-names only enter shell scripts via env vars) directly against the YAML files.
+safety rules (no `pull_request_target`, secrets kept out of untrusted jobs, branch names passed only
+via env vars) directly against the YAML files.
 
-**Why:** rules left in Slack or Jira are unversioned and noisy even when agents can search them,
-while unchecked docs in the repo rot into misinformation. Deterministic checks belong in types,
-linters, and tests first; lenses cover the semantic gap and force intent changes into small,
-high-priority `*.lens.md` diffs for human review.
-See [docs/manifesto.md](docs/manifesto.md), the draft Part II of
+**Why:** context left in Slack or Jira is unversioned and noisy even when agents can search it,
+while unchecked docs in the repo rot. Put deterministic checks in types, linters, and tests first;
+use lenses for the semantic gap and to surface intent changes as small `*.lens.md` diffs for human
+review. See [docs/manifesto.md](docs/manifesto.md), the draft Part II of
 [The Flawed Ephemeral Software Hypothesis](https://www.blackhc.net/essays/future_of_software/).
 
 ## Concepts
