@@ -23,6 +23,9 @@ scope: ["*.yml"]
   `refs/lensmd/cache/*` refs. Those triggered by a PR run only when the PR's
   head repository is this repository (a fork's branch could be named `main`);
   the scheduled/dispatched gc job takes no PR input at all.
+- The GitHub Pages workflow (`pages.yml`) runs only on `push` to `main` or
+  `workflow_dispatch` (never on PRs) and holds no secrets. Only its `deploy`
+  job is granted `pages: write` and `id-token: write` (never `contents: write`).
 - Lens-cache jobs run the `lensmd` tool from a trusted commit (the base branch).
   The single exception is the bootstrap PR whose base has no tool: the PR's
   copy then runs with the write token, which the trust model (branch pushers
