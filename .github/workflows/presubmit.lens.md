@@ -7,7 +7,7 @@ scope: ["*.yml"]
 
 - No workflow triggers on `pull_request_target`: PR code must never run with
   repository secrets from a privileged context. (`pull_request`, `push`,
-  `schedule` and `workflow_dispatch` are fine.)
+  `release`, `schedule` and `workflow_dispatch` are fine.)
 - The default token is least-privilege: `contents: read` at the workflow level.
   Only lens-cache jobs are granted `contents: write`, per job. They hold no
   agent credentials, run no agent, and are meant to write nothing but
@@ -17,6 +17,10 @@ scope: ["*.yml"]
 - The GitHub Pages workflow (`pages.yml`) runs only on `push` to `main` or
   `workflow_dispatch` (never on PRs) and holds no secrets. Only its `deploy`
   job is granted `pages: write` and `id-token: write` (never `contents: write`).
+- The PyPI publish workflow (`publish.yml`) runs only on `release` (`published`)
+  or `workflow_dispatch` (never on PRs) and holds no secrets. Its `build` job
+  uses only `contents: read`; only its `publish` job is granted `id-token: write`
+  (never `contents: write`) for OIDC Trusted Publishing in the `pypi` environment.
 - Lens-cache jobs run the `lensmd` tool from a trusted commit (the base branch).
   The single exception is the bootstrap PR whose base has no tool: the PR's
   copy then runs with the write token, which the trust model (branch pushers

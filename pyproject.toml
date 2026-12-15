@@ -1,10 +1,31 @@
 [project]
 name = "lensmd"
-version = "0.1.0"
+version = "1.0.0"
 description = "lensmd: *.lens.md files of falsifiable claims kept next to code, verified by agents in presubmit."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Andreas Kirsch", email = "blackhc@gmail.com" }]
 requires-python = ">=3.10"
 dependencies = []
+keywords = ["lenses", "ci", "presubmit", "agents", "invariants", "documentation"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://blackhc.github.io/lensmd/"
+Repository = "https://github.com/BlackHC/lensmd"
+Issues = "https://github.com/BlackHC/lensmd/issues"
 
 [project.scripts]
 lensmd = "lensmd.cli:main"  # `uvx lensmd check` works without --from
@@ -14,11 +35,20 @@ lens = "lensmd.cli:main"    # short alias once installed
 dev = ["pytest>=8"]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lensmd"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/lensmd",
+    "/tests",
+    "/README.md",
+    "/LICENSE",
+    "/pyproject.toml",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
