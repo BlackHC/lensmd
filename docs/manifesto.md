@@ -1,6 +1,6 @@
 # Lenses for Malleable Codebases
 
-*How to unlock the value of persisted intent in codebases.*
+*How to unlock the value of persisted intent in codebases*
 
 *Part II of ["The Flawed Ephemeral Software Hypothesis"](https://www.blackhc.net/essays/future_of_software/). Accompanying package: [`lensmd`](https://github.com/BlackHC/lensmd).*
 
