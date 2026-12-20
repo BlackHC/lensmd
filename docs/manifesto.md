@@ -4,23 +4,21 @@
 
 *Part II of ["The Flawed Ephemeral Software Hypothesis"](https://www.blackhc.net/essays/future_of_software/). Accompanying package: [`lensmd`](https://github.com/BlackHC/lensmd).*
 
-> **TL;DR.** Information trapped in Slack or Jira is unversioned and noisy even when agents can search it while unchecked docs inside a repo turn into misinformation. Instead of treating software as disposable, we should make repositories **self-contained**. We should put intent, invariants, and designs next to the code, and they should be *local*, *minimal*, and *continuously checked*. In this post, I introduce **lenses** (`*.lens.md`): small, local markdown files with falsifiable and actionable intent, which are bidirectionally checked against code on every PR by a read-only agent.
+> **TL;DR.** Information trapped in Slack or Jira is unversioned and noisy even when agents can search it while unchecked docs inside a repo rot. Instead we should make repositories **self-contained**. We should put intent, invariants, and designs next to the code, and they should be *local*, *minimal*, and *continuously checked*. Here, I introduce **lenses** (`*.lens.md`): small, local markdown files with falsifiable and actionable intent, which are bidirectionally checked against code on every PR by a read-only agent.
 
 ---
 
 Near the end of [Part I](https://www.blackhc.net/essays/future_of_software/), I used an example of adding multi-currency support to a payment system to contrast three ways of building software with AI:
 
 - A **traditional** team spends weeks scoping, implementing, and hunting down edge cases by hand.
-- An **ephemeral-software** team regenerates the payment module from an updated prompt and historical traces, only for new code to interact with old state so that customers in Brazil quietly receive refunds in the wrong currency.
-- A **malleable-software** team has an AI agent draft the implementation, generate migration scripts, and "update the spec" in one transaction before rolling out behind a canary.
+- An **ephemeral-code** team regenerates the payment module from an updated prompt and historical traces, only for new code to interact with old state so that customers in Brazil quietly receive refunds in the wrong currency.
+- A **malleable-code** team has an AI agent draft the implementation, generate migration scripts, and "update the spec" in one transaction before rolling out behind a canary.
 
-If you have worked on a production codebase recently, "update the spec" should come with a trigger warning.
-
-We know what happens to specs in repositories. Every codebase has a `docs/architecture.md` or a 900-line `CLAUDE.md` full of stern, outdated `IMPORTANT: NEVER DO X` rules (and Claude would probably perform better if you just deleted it).
+We know what happens to specs in repositories. Every codebase has a `docs/architecture.md` or a 900-line `CLAUDE.md` full of stern, outdated `IMPORTANT: NEVER DO X` rules—and Claude would probably perform better if you just deleted it. (If you have worked on a production codebase recently, "update the spec" should probably come with a trigger warning.)
 
 Human engineers quickly learn to ignore these files because experience teaches us to distrust prose. Comments go stale, design docs describe what someone hoped to build, and only the code running in production is truth. Even at places with high engineering standards, comments and documentation often rot quickly.
 
-In [Part I](https://www.blackhc.net/essays/future_of_software/), I argued that cheap code generation will not make software disposable because writing code was never the main cost of software engineering. The ephemeral software hypothesis had the direction backwards here. Discovering correct behavior when software meets reality (edge cases, state, compatibility, operational ambiguity) was, and remains, the bottleneck. Code stays the source of truth because ambiguity has to be resolved formally somewhere. Software becomes *malleable*, not *ephemeral*; much cheaper to modify, and definitely still persisted, versioned, and reviewed.
+In [Part I](https://www.blackhc.net/essays/future_of_software/), I argued that cheap code generation will not make software disposable because writing code was never the main cost of software engineering. The ephemeral software hypothesis had the direction backwards here. Discovering correct behavior when software meets reality (edge cases, state, compatibility, operational ambiguity) was, and remains, the actual bottleneck. Code stays the source of truth because ambiguity has to be resolved formally somewhere. Code becomes *malleable*, not *ephemeral*; much cheaper to modify, and definitely still persisted, versioned, and reviewed.
 
 This leaves a question Part I mostly glossed over: if AI agents do most of the editing, **what has to reside inside a codebase, so they can change it without breaking it?**
 
@@ -64,7 +62,7 @@ Until recently, checking prose claims against source code meant a human reviewer
 
 ## Lenses: Double-Entry Bookkeeping
 
-A **lens** is a short Markdown file (`<name>.lens.md`) of falsifiable claims about the code in its own folder. Unlike a generic review prompt ("check for SQL injection"), a lens states specific properties of *this* code ("only Stripe `pm_*` tokens enter this folder; raw card numbers never reach it", "verification agents run strictly read-only") along with why they exist.
+A **lens** is a short Markdown file (`<name>.lens.md`) of falsifiable claims about the code in its own folder. Unlike a generic review prompt ("check for SQL injection"), a lens states specific properties of *this* code ("verification agents run strictly read-only") along with why they exist.
 
 To show how the CLI works, here is a minimal toy example, [`examples/bookshop/pricing.lens.md`](../examples/bookshop/pricing.lens.md). (In practice, rules this small belong in types and property tests too; see the dogfooding bugs below for cases unit tests missed.)
 
