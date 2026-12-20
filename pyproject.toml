@@ -52,3 +52,7 @@ include = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "canary: live end-to-end tests invoking real agent CLIs (run with `pytest -m canary`)",
+]
+addopts = "-m 'not canary'"

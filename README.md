@@ -86,8 +86,8 @@ uv run lensmd list                    # lenses and their scopes
 uv run lensmd which src/foo.py        # which lenses cover this file?
 uv run lensmd lint                    # validate lenses/scopes (no agent)
 uv run lensmd affected -v             # lenses touched by your changes (no agent)
-uv run lensmd check                   # verify affected lenses with claude or codex
-uv run lensmd check --agent codex
+uv run lensmd check                   # verify affected lenses (claude, codex or agy)
+uv run lensmd check --agent agy
 uv run lensmd check --all --force     # full audit
 uv run lensmd prompt <lens>           # the exact prompt, for any other agent
 uv run lensmd cache setup             # once: `git fetch` also fetches lens caches
@@ -100,7 +100,8 @@ uv run lensmd new src/billing/rules   # scaffold a lens
 `lens` is a short alias for `lensmd`. Elsewhere: `uvx --from git+https://github.com/BlackHC/lensmd lensmd check`
 (`uvx lensmd check` once it's published to PyPI, where the name is free).
 Requires Python ≥ 3.10 and nothing else. Agent backends: `claude` (Read/Grep/Glob only),
-`codex` (read-only sandbox), or `cmd:<anything>`.
+`codex` (read-only sandbox), `agy` (Antigravity CLI, read-only permission deny rules),
+or `cmd:<anything>`.
 
 ## Presubmit
 

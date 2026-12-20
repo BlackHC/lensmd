@@ -62,7 +62,7 @@ every claim holds, then run `lensmd check <lens>`.
 ```bash
 lensmd lint                 # lens files parse, scopes are valid (no agent)
 lensmd affected -v          # which lenses your working-tree changes touch
-lensmd check                # verify affected lenses with an agent (claude/codex)
+lensmd check                # verify affected lenses with an agent (claude/codex/agy)
 lensmd cache push           # publish the caches your checks refreshed
 lensmd copilot              # regenerate .github/instructions/ after editing a lens
 ```

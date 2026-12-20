@@ -62,6 +62,7 @@ Within that boundary, the workflow adds defence in depth:
 ```bash
 uv run lensmd check                    # vs. merge-base with origin/main, incl. uncommitted
 uv run lensmd check --agent codex      # use Codex instead (read-only sandbox)
+uv run lensmd check --agent agy        # use Antigravity CLI (read-only deny rules)
 uv run lensmd check --all --force      # full audit of every lens
 uv run lensmd prompt <lens>            # print the exact prompt, for any other agent
 ```
@@ -86,3 +87,28 @@ To use the Copilot CLI (or any other agent) as the gate instead,
 `--agent 'cmd:<command>'` sends the prompt on stdin and parses the JSON
 verdict from stdout. This backend is **unsandboxed and untested with Copilot**;
 treat it as a starting point.
+
+## Harness canary tests
+
+`tests/test_canary.py` runs live end-to-end checks against real agent CLIs
+(`claude`, `codex`, `agy`) on a temporary copy of `examples/bookshop`:
+clean pass + cache write, `drift` detection, `code-violates-lens` detection, and
+read-only enforcement against a prompt-injection comment.
+
+Canary tests are excluded from default `pytest` runs (`addopts = "-m 'not canary'"`):
+
+```bash
+uv run pytest -m canary -v                                  # all installed CLIs
+LENS_CANARY_AGENTS=agy uv run pytest -m canary -v           # specific harness(es)
+LENS_CANARY_AGENTS=agy LENS_CANARY_MODEL=gemini-2.5-pro uv run pytest -m canary -v
+```
+
+`.github/workflows/canary.yml` runs the canary suite on manual dispatch or a
+weekly schedule (never on PRs). Add whichever repository secrets you want tested:
+
+| Harness | Secret(s) |
+|---------|-----------|
+| `claude` | `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` |
+| `codex` | `OPENAI_API_KEY` |
+| `agy` | `GEMINI_API_KEY` (configured with `{"modelProvider": "gemini"}` in CI) |
+
