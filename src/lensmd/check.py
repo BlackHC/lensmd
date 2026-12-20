@@ -375,6 +375,77 @@ def run_codex(root: Path, prompt: str, model: str | None, timeout: int) -> tuple
     return extract_json(out), raw
 
 
+# Session-only settings override for Antigravity CLI (`agy --settings <file>`).
+# Deny rules take strict precedence over Ask/Allow in every mode. Workspace
+# file reads remain allowed by default; writes, shell, MCP and web are denied.
+AGY_SETTINGS = {
+    "agentMode": "",
+    "toolPermission": "request-review",
+    "allowNonWorkspaceAccess": False,
+    "permissions": {
+        "allow": [],
+        "ask": [],
+        "deny": [
+            "write_file(*)",
+            "command(*)",
+            "mcp(*)",
+            "read_url(*)",
+            "execute_url(*)",
+        ],
+    },
+}
+
+
+def _parse_agy_stream(stdout: str) -> dict | None:
+    """Extract the verdict object from `agy --output-format stream-json` (or `json`)."""
+    result_payload: dict | None = None
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("event") == "result" and isinstance(ev.get("result"), dict):
+            result_payload = ev["result"]
+        elif "status" in ev and ("structured_output" in ev or "response" in ev or "error" in ev):
+            result_payload = ev
+    if result_payload is None:
+        return extract_json(stdout)
+    if result_payload.get("status") not in (None, "SUCCESS"):
+        return None
+    if isinstance(result_payload.get("structured_output"), dict):
+        return result_payload["structured_output"]
+    if isinstance(result_payload.get("response"), str):
+        return extract_json(result_payload["response"])
+    return None
+
+
+def run_agy(root: Path, prompt: str, model: str | None, timeout: int) -> tuple[dict | None, str]:
+    with tempfile.TemporaryDirectory() as tmp:
+        schema = Path(tmp, "schema.json")
+        schema.write_text(json.dumps(VERDICT_SCHEMA))
+        settings = Path(tmp, "settings.json")
+        settings.write_text(json.dumps(AGY_SETTINGS))
+        cmd = [
+            "agy",
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--json-schema", str(schema),
+            "--settings", str(settings),
+        ]
+        if model:
+            cmd += ["--model", model]
+        payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+        proc = subprocess.run(cmd, cwd=root, input=payload, capture_output=True,
+                              text=True, timeout=timeout)
+    raw = proc.stdout + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
+    return _parse_agy_stream(proc.stdout), raw
+
+
 def run_command(command: str):
     """Generic backend: prompt on stdin, answer (containing the JSON) on stdout.
     Use for Copilot CLI or any other agent, e.g. --agent 'cmd:copilot -p -'.
@@ -389,9 +460,9 @@ def run_command(command: str):
 def get_backend(name: str):
     if name.startswith("cmd:"):
         return run_command(name[4:])
-    backends = {"claude": run_claude, "codex": run_codex}
+    backends = {"claude": run_claude, "codex": run_codex, "agy": run_agy}
     if name not in backends:
-        raise ValueError(f"unknown agent {name!r} (choose claude, codex or cmd:<command>)")
+        raise ValueError(f"unknown agent {name!r} (choose claude, codex, agy or cmd:<command>)")
     if not shutil.which(name):
         raise ValueError(f"'{name}' is not on PATH")
     return backends[name]
@@ -401,10 +472,10 @@ def detect_agent() -> str:
     env = os.environ.get("LENS_AGENT")
     if env:
         return env
-    for name in ("claude", "codex"):
+    for name in ("claude", "codex", "agy"):
         if shutil.which(name):
             return name
-    raise ValueError("no agent found: install claude or codex, or pass --agent")
+    raise ValueError("no agent found: install claude, codex or agy, or pass --agent")
 
 
 def verify(root: Path, lens: Lens, prompt: str, agent: str, model: str | None,

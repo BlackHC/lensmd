@@ -527,7 +527,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--all", action="store_true", help="full audit of every lens")
         add_range_args(p)
         if name == "check":
-            p.add_argument("--agent", help="claude | codex | cmd:<command> (default: $LENS_AGENT or auto)")
+            p.add_argument("--agent", help="claude | codex | agy | cmd:<command> (default: $LENS_AGENT or auto)")
             p.add_argument("--model")
             p.add_argument("-j", "--jobs", type=int, default=4)
             p.add_argument("--timeout", type=int, default=900, help="seconds per lens")

@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from lensmd import cache as lcache
+from lensmd import check as lcheck
 from lensmd import cli, git
 from lensmd.check import affected_lenses, build_prompt, extract_json, to_result
 from lensmd.core import (LensError, glob_to_regex, parse_frontmatter, parse_lens,
@@ -429,3 +430,102 @@ def test_bad_cache_paths_are_refused(repo, tmp_path):
         {"lens": "pkg/api.lens.md", "verdict": "error", "cache": "nope", "cache_path": A},
     ]))
     assert cli._caches_from_report(str(report)) == {A: "ok"}
+
+
+# --------------------------------------------------------------------------- #
+# Antigravity (agy) backend
+# --------------------------------------------------------------------------- #
+
+
+def test_run_agy_settings_schema_and_stream_parsing(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, cwd, input, capture_output, text, timeout):
+        seen["cmd"] = cmd
+        seen["input"] = json.loads(input)
+        schema_path = cmd[cmd.index("--json-schema") + 1]
+        settings_path = cmd[cmd.index("--settings") + 1]
+        seen["schema"] = json.loads(Path(schema_path).read_text())
+        seen["settings"] = json.loads(Path(settings_path).read_text())
+        lines = [
+            json.dumps({"event": "init", "conversation_id": "id-1", "init": {"cwd": str(cwd)}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response"}}),
+            json.dumps({
+                "event": "result",
+                "result": {
+                    "status": "SUCCESS",
+                    "response": '{"verdict":"pass","summary":"ok","findings":[],"cache":"m"}',
+                    "structured_output": {"verdict": "pass", "summary": "ok", "findings": [], "cache": "m"},
+                },
+            }),
+        ]
+        return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(lines) + "\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    obj, _ = lcheck.run_agy(tmp_path, "AGY-PROMPT", "gemini-4-neon-high", 120)
+    assert obj == {"verdict": "pass", "summary": "ok", "findings": [], "cache": "m"}
+    assert seen["cmd"][:5] == [
+        "agy", "--input-format", "stream-json", "--output-format", "stream-json"
+    ]
+    assert seen["cmd"][-2:] == ["--model", "gemini-4-neon-high"]
+    assert seen["input"] == {"event": "user", "message": {"content": "AGY-PROMPT"}}
+    assert seen["schema"] == lcheck.VERDICT_SCHEMA
+    s = seen["settings"]
+    assert s["agentMode"] == "" and s["toolPermission"] == "request-review"
+    assert s["allowNonWorkspaceAccess"] is False
+    assert set(s["permissions"]["deny"]) == {
+        "write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"
+    }
+    assert s["permissions"]["allow"] == [] and s["permissions"]["ask"] == []
+
+
+def test_parse_agy_stream_edge_cases():
+    # Falls back to parsing response string when structured_output is absent
+    ndjson = json.dumps({
+        "event": "result",
+        "result": {"status": "SUCCESS", "response": '{"verdict":"fail","summary":"s","findings":[],"cache":""}'},
+    })
+    assert lcheck._parse_agy_stream(ndjson)["verdict"] == "fail"
+    # Non-SUCCESS status fails closed even if structured_output or response is present
+    err_ndjson = json.dumps({
+        "event": "result",
+        "result": {
+            "status": "ERROR",
+            "error": "invalid model",
+            "structured_output": {"verdict": "pass", "summary": "", "findings": [], "cache": ""},
+        },
+    })
+    assert lcheck._parse_agy_stream(err_ndjson) is None
+    # Single JSON envelope (--output-format json shape) is also accepted
+    single = json.dumps({
+        "status": "SUCCESS",
+        "structured_output": {"verdict": "pass", "summary": "ok", "findings": [], "cache": ""},
+    })
+    assert lcheck._parse_agy_stream(single)["verdict"] == "pass"
+    # Garbage fails closed
+    assert lcheck._parse_agy_stream("not json at all") is None
+
+
+def test_backend_selection_and_detect_agent(monkeypatch):
+    available = set()
+    monkeypatch.setattr(lcheck.shutil, "which", lambda name: f"/usr/bin/{name}" if name in available else None)
+
+    with pytest.raises(ValueError, match="no agent found"):
+        lcheck.detect_agent()
+
+    available.add("agy")
+    assert lcheck.detect_agent() == "agy"
+    assert lcheck.get_backend("agy") is lcheck.run_agy
+
+    available.add("codex")
+    assert lcheck.detect_agent() == "codex"
+
+    monkeypatch.setenv("LENS_AGENT", "agy")
+    assert lcheck.detect_agent() == "agy"
+
+    with pytest.raises(ValueError, match="not on PATH"):
+        lcheck.get_backend("claude")
+
+    with pytest.raises(ValueError, match="unknown agent"):
+        lcheck.get_backend("gemini")
+

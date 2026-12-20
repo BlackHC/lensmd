@@ -55,8 +55,11 @@ lensmd is the thing that enforces lenses, so it gets one too.
   "read-only" git subcommands accept `--output=<file>`), and never loads the
   checked-out repo's project/local settings (hooks, plugins) or MCP servers,
   since that code may come from an untrusted PR; the Codex backend runs
-  in the `read-only` sandbox. The generic `cmd:` backend is the caller's
-  responsibility and is documented as unsandboxed.
+  in the `read-only` sandbox; the Antigravity (`agy`) backend passes session
+  `--settings` that deny `write_file(*)`, `command(*)`, `mcp(*)`, `read_url(*)`
+  and `execute_url(*)` and disable non-workspace access (note: `agy` has no CLI
+  flag to suppress workspace hooks in already-trusted repos). The generic `cmd:`
+  backend is the caller's responsibility and is documented as unsandboxed.
 - `lensmd check` writes into the working tree only the files named by
   `--report`/`--summary`. Its pass cache lives in the git directory. `lensmd new`
   and `lensmd copilot` are the only other commands that write working-tree

@@ -30,6 +30,10 @@ scope: ["*.yml"]
   or `workflow_dispatch` (never on PRs) and holds no secrets. Its `build` job
   uses only `contents: read`; only its `publish` job is granted `id-token: write`
   (never `contents: write`) for OIDC Trusted Publishing in the `pypi` environment.
+- The live harness canary workflow (`canary.yml`) runs only on `schedule` or
+  `workflow_dispatch` (never on PRs), uses `contents: read` only, passes inputs
+  only via environment variables, and scopes each harness job to its own API
+  key secret(s) only.
 - Lens-cache jobs run the `lensmd` tool from a trusted commit (the base branch).
   The single exception is the bootstrap PR whose base has no tool: the PR's
   copy then runs with the write token, which the trust model (branch pushers
