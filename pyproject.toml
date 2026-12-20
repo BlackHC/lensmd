@@ -1,6 +1,6 @@
 [project]
 name = "lensmd"
-version = "1.0.0"
+version = "1.1.0"
 description = "lensmd: *.lens.md files of falsifiable claims kept next to code, verified by agents in presubmit."
 readme = "README.md"
 license = "MIT"
