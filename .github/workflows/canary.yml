@@ -59,7 +59,7 @@ jobs:
         run: npm install -g @anthropic-ai/claude-code
       - name: Run Claude canary tests
         if: steps.creds.outputs.ready == 'true'
-        run: uv run --frozen pytest -m canary -v
+        run: uv run pytest -m canary -v
 
   codex:
     if: github.event_name != 'workflow_dispatch' || inputs.agent == 'all' || inputs.agent == 'codex'
@@ -97,7 +97,7 @@ jobs:
         run: npm install -g @openai/codex
       - name: Run Codex canary tests
         if: steps.creds.outputs.ready == 'true'
-        run: uv run --frozen pytest -m canary -v
+        run: uv run pytest -m canary -v
 
   agy:
     if: github.event_name != 'workflow_dispatch' || inputs.agent == 'all' || inputs.agent == 'agy'
@@ -134,4 +134,4 @@ jobs:
           printf '{"modelProvider":"gemini"}\n' > "$HOME/.gemini/antigravity-cli/settings.json"
       - name: Run Antigravity CLI canary tests
         if: steps.creds.outputs.ready == 'true'
-        run: uv run --frozen pytest -m canary -v
+        run: uv run pytest -m canary -v

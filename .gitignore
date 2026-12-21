@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 .venv/
+uv.lock
 .pytest_cache/
 dist/
 _site/

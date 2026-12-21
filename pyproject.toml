@@ -1,6 +1,6 @@
 [project]
 name = "lensmd"
-version = "1.1.0"
+dynamic = ["version"]
 description = "lensmd: *.lens.md files of falsifiable claims kept next to code, verified by agents in presubmit."
 readme = "README.md"
 license = "MIT"
@@ -37,6 +37,9 @@ dev = ["pytest>=8"]
 [build-system]
 requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/lensmd/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lensmd"]
