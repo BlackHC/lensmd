@@ -1,6 +1,7 @@
 # lensmd
 
 [![Essay: Keep It in the Repo](https://img.shields.io/badge/Essay-Keep%20It%20in%20the%20Repo-0969da)](https://blackhc.github.io/lensmd/)
+[![PyPI](https://img.shields.io/pypi/v/lensmd)](https://pypi.org/project/lensmd/)
 [![lenses CI](https://github.com/BlackHC/lensmd/actions/workflows/lenses.yml/badge.svg)](https://github.com/BlackHC/lensmd/actions/workflows/lenses.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-%E2%89%A53.10-blue)](pyproject.toml)
 
@@ -97,8 +98,8 @@ uv run lensmd copilot                 # generate Copilot path-specific instructi
 uv run lensmd new src/billing/rules   # scaffold a lens
 ```
 
-`lens` is a short alias for `lensmd`. Elsewhere: `uvx --from git+https://github.com/BlackHC/lensmd lensmd check`
-(`uvx lensmd check` once it's published to PyPI, where the name is free).
+`lens` is a short alias for `lensmd`. Outside this repo, run `uvx lensmd check` directly from
+[PyPI](https://pypi.org/project/lensmd/) (or install with `uv tool install lensmd` / `pip install lensmd`).
 Requires Python ≥ 3.10 and nothing else. Agent backends: `claude` (Read/Grep/Glob only),
 `codex` (read-only sandbox), `agy` (Antigravity CLI, read-only permission deny rules),
 or `cmd:<anything>`.
@@ -118,7 +119,10 @@ to update lenses only for intended behaviour changes, and to run `lensmd check` 
 
 ## Status
 
-v0 prototype, dogfooded on this repository via [`src/lensmd/invariants.lens.md`](src/lensmd/invariants.lens.md)
-and [`.github/workflows/presubmit.lens.md`](.github/workflows/presubmit.lens.md). Both sandboxing fixes
-from the initial self-checks above are now explicit claims in `invariants.lens.md`.
-(The trust boundary for CI is still push access; see [docs/ci.md](docs/ci.md).)
+Published on [PyPI](https://pypi.org/project/lensmd/) (v1.x, MIT licensed) and dogfooded on this
+repository via [`src/lensmd/invariants.lens.md`](src/lensmd/invariants.lens.md) and
+[`.github/workflows/presubmit.lens.md`](.github/workflows/presubmit.lens.md), backed by a live
+canary test suite ([`.github/workflows/canary.yml`](.github/workflows/canary.yml)) against the
+`claude`, `codex`, and `agy` backends. Both sandboxing fixes from the initial self-checks above are
+now explicit claims in `invariants.lens.md`. (The trust boundary for CI is still push access; see
+[docs/ci.md](docs/ci.md).)
