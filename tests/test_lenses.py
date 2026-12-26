@@ -474,9 +474,74 @@ def test_run_agy_settings_schema_and_stream_parsing(tmp_path, monkeypatch):
     assert s["agentMode"] == "" and s["toolPermission"] == "request-review"
     assert s["allowNonWorkspaceAccess"] is False
     assert set(s["permissions"]["deny"]) == {
-        "write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"
+        "write_file(*)",
+        "command(*)",
+        "mcp(*)",
+        "read_url(*)",
+        "execute_url(*)",
+        "read_file(.git)",
+        f"read_file({(tmp_path / '.git').resolve().as_posix()})",
     }
     assert s["permissions"]["allow"] == [] and s["permissions"]["ask"] == []
+
+
+def test_agy_settings_denies_worktree_gitdir(tmp_path):
+    real_git = tmp_path / "main.git" / "worktrees" / "wt"
+    real_git.mkdir(parents=True)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / ".git").write_text("gitdir: ../main.git/worktrees/wt\n")
+
+    deny = lcheck._agy_settings(wt)["permissions"]["deny"]
+    assert "read_file(.git)" in deny
+    assert f"read_file({(wt / '.git').resolve().as_posix()})" in deny
+    assert f"read_file({real_git.resolve().as_posix()})" in deny
+
+
+def test_verify_agy_surfaces_denied_actions_and_errors(tmp_path, monkeypatch):
+    monkeypatch.setattr(lcheck.shutil, "which", lambda name: "/usr/bin/agy" if name == "agy" else None)
+
+    def mock_agy_output(result_obj, stderr=""):
+        line = json.dumps({"event": "result", "result": result_obj}) + "\n"
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, stdout=line, stderr=stderr),
+        )
+
+    # Reproduces agy's headless ask-denial empty-response quirk: status=SUCCESS, response="", denied_actions=[...]
+    mock_agy_output(
+        {
+            "status": "SUCCESS",
+            "response": "",
+            "denied_actions": [{"action": "read_file", "target": ".git/modules/tinker/HEAD"}],
+        },
+        stderr='agy: no output produced — a tool required the "read_file" permission',
+    )
+    r = lcheck.verify(tmp_path, LENS, "prompt", "agy", None, 60)
+    assert r.verdict == "error"
+    assert "permission denial" in r.summary
+    assert "read_file(.git/modules/tinker/HEAD)" in r.summary
+    assert "no output produced" in r.raw
+
+    # Non-SUCCESS status surfaces agy's error message instead of generic parse error
+    mock_agy_output({"status": "ERROR", "response": "", "error": "invalid model"})
+    r = lcheck.verify(tmp_path, LENS, "prompt", "agy", None, 60)
+    assert r.verdict == "error"
+    assert "status=ERROR" in r.summary and "invalid model" in r.summary
+    assert "invalid model" in r.raw
+
+    # If agy recovers and still returns a valid structured_output alongside denied_actions, keep the verdict
+    mock_agy_output(
+        {
+            "status": "SUCCESS",
+            "response": "",
+            "structured_output": {"verdict": "pass", "summary": "ok", "findings": [], "cache": "c"},
+            "denied_actions": [{"action": "read_file", "target": ".git/HEAD"}],
+        }
+    )
+    r = lcheck.verify(tmp_path, LENS, "prompt", "agy", None, 60)
+    assert r.verdict == "pass" and r.summary == "ok"
 
 
 def test_parse_agy_stream_edge_cases():
