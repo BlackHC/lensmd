@@ -100,7 +100,8 @@ Lens caches never live in any branch's history. They live in hidden git refs:
 | `refs/lensmd/local/<branch>` (local) | your unpushed writes; fetching never touches them |
 
 Inside a snapshot, the cache for `billing/billing.lens.md` is stored at
-`files/billing/.lenses/billing.cache.md`. The `files/` prefix is needed
+`files/billing/.lenses/billing.cache.md` and its pass receipt (when passing)
+at `files/billing/.lenses/billing.pass.json`. The `files/` prefix is needed
 because GitHub refuses workflow-token pushes of any tree with
 `.github/workflows/*` at its root, even to non-branch refs.
 
@@ -109,10 +110,12 @@ because GitHub refuses workflow-token pushes of any tree with
   base's understanding, accumulates its own while you keep pushing, and never
   fights other branches.
 - **Writing:**
-  - `lensmd check` records refreshed caches in `refs/lensmd/local/<branch>`.
+  - `lensmd check` records refreshed caches and pass receipts in
+    `refs/lensmd/local/<branch>`.
   - `lensmd cache push` publishes them.
-  - In CI, a separate job publishes the caches from the check report to
-    `refs/lensmd/cache/<PR branch>`. That job has no secrets and is non-fatal.
+  - In CI, a separate job publishes the caches and pass receipts from the check
+    report to `refs/lensmd/cache/<PR branch>`. That job has no secrets and is
+    non-fatal.
   - Updates are compare-and-swap with retries, and overlay files: concurrent
     writers never lose each other's files.
 - **Lifecycle** (`.github/workflows/lensmd-cache.yml`):
@@ -142,9 +145,13 @@ because GitHub refuses workflow-token pushes of any tree with
 - **Branch naming:** caches are keyed by the *remote* branch name (the
   upstream of your local branch), which is what CI sees.
 
-## Local pass cache
+## Pass cache
 
-`lensmd check` records `(lens text + in-scope file hashes) → pass` in
-`.git/lensmd-pass-cache.json`. Unchanged lenses are skipped on re-runs
-(`--force` re-checks them). This file is never committed, so it cannot be used
-to skip the CI check.
+`lensmd check` records `(lens text + in-scope file hashes, agent, model) → pass`
+locally in `.git/lensmd-pass-cache.json` and, per branch, as
+`<folder>/.lenses/<name>.pass.json` in `refs/lensmd/cache/<branch>` (published
+by `lensmd cache push`, including CI's `--from-report` job). On subsequent
+runs—including subsequent pushes to the same PR on ephemeral CI runners—lenses
+whose content fingerprint, agent, and model all match a recorded pass are
+skipped (`--force` re-checks them). Neither file is ever committed to any
+branch's tree, so a PR cannot forge a pass by editing files in the repository.

@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 LENS_SUFFIX = ".lens.md"
 META_DIR = ".lenses"
 CACHE_SUFFIX = ".cache.md"
+PASS_SUFFIX = ".pass.json"
 
 DEFAULT_SCOPE = ("*",)  # files directly in the lens's folder
 KNOWN_KEYS = {"title", "scope", "exclude"}
@@ -171,6 +172,10 @@ class Lens:
     @property
     def cache_path(self) -> str:
         return _join(self.folder, META_DIR, self.name + CACHE_SUFFIX)
+
+    @property
+    def pass_path(self) -> str:
+        return _join(self.folder, META_DIR, self.name + PASS_SUFFIX)
 
     def relative(self, repo_path: str) -> str | None:
         """Path relative to the lens folder, or None if outside it."""

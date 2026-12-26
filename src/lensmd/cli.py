@@ -5,18 +5,49 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
 from . import __version__, cache as lcache, git
-from .check import (Affected, Result, affected_lenses, build_prompt, deleted_lenses, render_cache,
-                    detect_agent, uncovered_changes, verify)
-from .core import (CACHE_SUFFIX, LENS_SUFFIX, META_DIR, Lens, LensError, find_lens_paths, fingerprint, load_lens,
-                   symlink_escapes)
+from .check import (Affected, Result, affected_lenses, banner_commit, build_prompt, deleted_lenses,
+                    detect_agent, format_usage, render_cache, sum_usage, uncovered_changes, verify)
+from .core import (CACHE_SUFFIX, LENS_SUFFIX, META_DIR, PASS_SUFFIX, Lens, LensError,
+                   find_lens_paths, fingerprint, load_lens, symlink_escapes)
 
 ICON = {"pass": "✅", "fail": "❌", "uncertain": "⚠️", "error": "💥", "cached": "♻️"}
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _agent_label(agent: str, model: str | None) -> str:
+    return f"{agent}/{model}" if model else agent
+
+
+def _pass_matches(hit: dict | None, fp: str, agent: str, model: str | None) -> bool:
+    if not isinstance(hit, dict):
+        return False
+    if hit.get("verdict") != "pass" or hit.get("fingerprint") != fp:
+        return False
+    if hit.get("agent") != agent:
+        return False
+    return (hit.get("model") or None) == (model or None)
+
+
+def _pass_record(lens_path: str, fp: str, agent: str, model: str | None,
+                 commit: str, checked_at: int) -> dict:
+    rec: dict = {
+        "lens": lens_path,
+        "fingerprint": fp,
+        "verdict": "pass",
+        "agent": agent,
+        "model": model or None,
+        "checked_at": checked_at,
+    }
+    if commit:
+        rec["commit"] = commit[:12]
+    return rec
 
 
 # --------------------------------------------------------------------------- #
@@ -77,6 +108,21 @@ class Ctx:
 
     def cache_for(self, lens: Lens):
         return lcache.lookup(self.root, lens.cache_path, self.branch, self.base)
+
+    def pass_entries_for(self, lens: Lens) -> list[tuple[dict, str]]:
+        return lcache.lookup_passes(self.root, lens.pass_path, self.branch, self.base)
+
+    def find_pass_hit(self, lens: Lens, local_cache: dict, fp: str,
+                      agent: str, model: str | None) -> tuple[dict, str] | None:
+        hit = local_cache.get(lens.path)
+        if _pass_matches(hit, fp, agent, model):
+            return hit, "local"
+        for data, ref in self.pass_entries_for(lens):
+            if data.get("lens") and data.get("lens") != lens.path:
+                continue
+            if _pass_matches(data, fp, agent, model):
+                return data, ref
+        return None
 
     def pass_cache_path(self) -> Path:
         return git.git_dir(self.root) / "lensmd-pass-cache.json"
@@ -229,57 +275,88 @@ def cmd_check(ctx: Ctx, args) -> int:
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+    model = args.model or os.environ.get("LENS_MODEL") or None
+
+    if not args.offline:
+        ctx.fetch_caches()
 
     cache = ctx.load_pass_cache()
     results: list[Result] = []
     todo = []
     for lens, a in targets:
         fp = fingerprint(ctx.root, lens, ctx.files)
-        hit = cache.get(lens.path)
-        if not args.force and hit and hit.get("fingerprint") == fp and hit.get("verdict") == "pass":
-            results.append(Result(lens.path, "pass", f"cached pass ({hit.get('agent')}, unchanged since)"))
-            print(f"{ICON['cached']} {lens.path}: unchanged since last pass (use --force to re-check)")
+        matched = None if args.force else ctx.find_pass_hit(lens, cache, fp, agent, model)
+        if matched:
+            hit, source = matched
+            label = _agent_label(hit.get("agent") or agent, hit.get("model"))
+            src_note = "" if source == "local" else f", {source}"
+            results.append(Result(
+                lens.path, "pass", f"cached pass ({label}{src_note}, unchanged since)",
+                agent=agent, model=model, fingerprint=fp, cached=True,
+            ))
+            print(f"{ICON['cached']} {lens.path}: unchanged since last pass{src_note} (use --force to re-check)")
+            if source != "local":
+                cache[lens.path] = hit
             continue
         todo.append((lens, a, fp))
 
-    if todo and not args.offline:
-        ctx.fetch_caches()
-    head_commit = git.run(ctx.root, "rev-parse", head or "HEAD").strip()
-    print(f"checking {len(todo)} lens(es) with {agent}...", file=sys.stderr)
+    if todo:
+        head_commit = git.run(ctx.root, "rev-parse", head or "HEAD").strip()
+        label = _agent_label(agent, model)
+        print(f"checking {len(todo)} lens(es) with {label}...", file=sys.stderr)
 
-    def work(item):
-        lens, a, fp = item
-        t0 = time.time()
-        prompt = build_prompt(ctx.root, a, lens, ctx.files, base, head, ctx.cache_for(lens))
-        r = verify(ctx.root, lens, prompt, agent, args.model, args.timeout)
-        return lens, fp, r, time.time() - t0
+        def work(item):
+            lens, a, fp = item
+            t0 = time.monotonic()
+            prompt = build_prompt(ctx.root, a, lens, ctx.files, base, head, ctx.cache_for(lens))
+            r = verify(ctx.root, lens, prompt, agent, model, args.timeout)
+            return lens, fp, r, time.monotonic() - t0
 
-    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        for lens, fp, r, dt in pool.map(work, todo):
-            results.append(r)
-            _print_result(r, dt, args.verbose)
-            if r.verdict == "pass":
-                cache[lens.path] = {"fingerprint": fp, "verdict": "pass", "agent": agent,
-                                    "checked_at": int(time.time())}
-            else:
-                cache.pop(lens.path, None)
-            if r.cache.strip() and r.verdict in ("pass", "fail"):
-                r.cache = render_cache(lens, r.cache, head_commit)
-                r.cache_path = lens.cache_path
-                if args.write_cache and ctx.branch:
-                    lcache.write_local(ctx.root, ctx.branch, {lens.cache_path: r.cache})
-                    print(f"   cache updated in {lcache.LOCAL_NS}{ctx.branch} "
-                          "(publish: lensmd cache push)")
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            for lens, fp, r, dt in pool.map(work, todo):
+                r.fingerprint = fp
+                r.commit = head_commit[:12]
+                results.append(r)
+                _print_result(r, dt, args.verbose)
+                snapshot_updates: dict[str, str] = {}
+                if r.verdict == "pass":
+                    rec = _pass_record(lens.path, fp, agent, model, head_commit, int(time.time()))
+                    cache[lens.path] = rec
+                    snapshot_updates[lens.pass_path] = json.dumps(rec, indent=1, sort_keys=True) + "\n"
+                else:
+                    cache.pop(lens.path, None)
+                if r.cache.strip() and r.verdict in ("pass", "fail"):
+                    r.cache = render_cache(lens, r.cache, head_commit)
+                    r.cache_path = lens.cache_path
+                    snapshot_updates[lens.cache_path] = r.cache
+                if snapshot_updates and args.write_cache and ctx.branch:
+                    lcache.write_local(ctx.root, ctx.branch, snapshot_updates)
+                    if lens.cache_path in snapshot_updates:
+                        print(f"   cache updated in {lcache.LOCAL_NS}{ctx.branch} "
+                              "(publish: lensmd cache push)")
     ctx.save_pass_cache(cache)
     _write_reports(args, results)
 
     bad = [r for r in results if r.verdict != "pass"]
-    print(f"\n{len(results) - len(bad)}/{len(results)} lens(es) pass")
+    n_cached = sum(1 for r in results if r.cached)
+    total_dt = sum(r.duration_s for r in results)
+    usage_str = format_usage(sum_usage(results))
+    tail_parts = []
+    if n_cached:
+        tail_parts.append(f"{n_cached} cached")
+    if todo:
+        tail_parts.append(f"{len(todo)} checked in {total_dt:.0f}s")
+    if usage_str:
+        tail_parts.append(usage_str)
+    tail = f" ({'; '.join(tail_parts)})" if tail_parts else ""
+    print(f"\n{len(results) - len(bad)}/{len(results)} lens(es) pass{tail}")
     return 1 if bad else 0
 
 
 def _print_result(r: Result, dt: float, verbose: bool) -> None:
-    print(f"{ICON.get(r.verdict, '?')} {r.lens}: {r.verdict} ({dt:.0f}s) — {r.summary}")
+    u = format_usage(r.usage)
+    meta = f"{dt:.0f}s; {u}" if u else f"{dt:.0f}s"
+    print(f"{ICON.get(r.verdict, '?')} {r.lens}: {r.verdict} ({meta}) — {r.summary}")
     for f in r.findings:
         loc = f"{f.get('file')}:{f.get('line')}" if f.get("line") else (f.get("file") or "")
         print(f"   [{f.get('severity')}/{f.get('kind')}] {loc}")
@@ -307,8 +384,30 @@ def _write_reports(args, results: list[Result]) -> None:
             fh.write("## Lens check\n\n")
             if not results:
                 fh.write("No lenses affected by this change.\n")
+                return
+            fh.write("| Lens | Verdict | Time | Usage |\n")
+            fh.write("|------|---------|------|-------|\n")
             for r in results:
-                fh.write(f"### {ICON.get(r.verdict, '?')} `{r.lens}` — {r.verdict}\n\n{r.summary}\n\n")
+                if r.cached:
+                    verdict_cell = f"{ICON['cached']} cached pass"
+                    time_cell = "—"
+                    usage_cell = "—"
+                else:
+                    verdict_cell = f"{ICON.get(r.verdict, '?')} {r.verdict}"
+                    time_cell = f"{r.duration_s:.0f}s" if r.duration_s else "—"
+                    usage_cell = format_usage(r.usage) or "—"
+                fh.write(f"| `{r.lens}` | {verdict_cell} | {time_cell} | {usage_cell} |\n")
+            passed = sum(1 for r in results if r.verdict == "pass")
+            n_cached = sum(1 for r in results if r.cached)
+            total_dt = sum(r.duration_s for r in results)
+            total_usage = format_usage(sum_usage(results)) or "—"
+            cached_note = f" ({n_cached} cached)" if n_cached else ""
+            total_time = f"{total_dt:.0f}s" if total_dt else "—"
+            fh.write(f"| **Total** | **{passed}/{len(results)} pass{cached_note}** "
+                     f"| **{total_time}** | **{total_usage}** |\n\n")
+            for r in results:
+                icon = ICON["cached"] if r.cached else ICON.get(r.verdict, "?")
+                fh.write(f"### {icon} `{r.lens}` — {r.verdict}\n\n{r.summary}\n\n")
                 for f in r.findings:
                     loc = f"`{f.get('file')}:{f.get('line')}`" if f.get("file") else ""
                     fh.write(f"- **{f.get('severity')} / {f.get('kind')}** {loc}\n"
@@ -323,14 +422,26 @@ def _write_reports(args, results: list[Result]) -> None:
 def cmd_status(ctx: Ctx, args) -> int:
     cache = ctx.load_pass_cache()
     for l in ctx.select(args.lens):
-        hit = cache.get(l.path)
-        if not hit:
-            state = "never checked"
-        elif hit["fingerprint"] == fingerprint(ctx.root, l, ctx.files):
-            state = f"fresh (passed with {hit.get('agent')} "
-            state += time.strftime("%Y-%m-%d %H:%M", time.localtime(hit.get("checked_at", 0))) + ")"
-        else:
+        fp = fingerprint(ctx.root, l, ctx.files)
+        candidates: list[tuple[dict, str]] = []
+        if isinstance(cache.get(l.path), dict):
+            candidates.append((cache[l.path], "local"))
+        for data, ref in ctx.pass_entries_for(l):
+            if data.get("lens") and data.get("lens") != l.path:
+                continue
+            candidates.append((data, ref))
+        fresh = next(((d, src) for d, src in candidates
+                      if d.get("verdict") == "pass" and d.get("fingerprint") == fp), None)
+        if fresh:
+            hit, src = fresh
+            label = _agent_label(hit.get("agent") or "?", hit.get("model"))
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(hit.get("checked_at", 0)))
+            src_note = "" if src == "local" else f", {src}"
+            state = f"fresh (passed with {label} {when}{src_note})"
+        elif candidates:
             state = "stale (lens or in-scope code changed since last pass)"
+        else:
+            state = "never checked"
         print(f"{l.path}: {state}")
     return 0
 
@@ -409,6 +520,36 @@ def _caches_from_report(path: str) -> dict[str, str]:
     return files
 
 
+def _passes_from_report(path: str) -> dict[str, str]:
+    files = {}
+    now = int(time.time())
+    for r in json.loads(Path(path).read_text()):
+        if r.get("verdict") != "pass" or r.get("cached"):
+            continue
+        lens = r.get("lens") or ""
+        fp = r.get("fingerprint") or ""
+        agent = r.get("agent") or ""
+        if not (lens.endswith(LENS_SUFFIX) and isinstance(fp, str) and _SHA256_RE.match(fp)
+                and isinstance(agent, str) and agent):
+            continue
+        name = PurePosixPath(lens).name[: -len(LENS_SUFFIX)]
+        parent = str(PurePosixPath(lens).parent)
+        pp = ("" if parent == "." else parent + "/") + f"{META_DIR}/{name}{PASS_SUFFIX}"
+        if not name or not lcache.valid_pass_path(pp):
+            print(f"skipping suspicious pass entry {pp!r} for {lens!r}", file=sys.stderr)
+            continue
+        commit = r.get("commit") or banner_commit(r.get("cache")) or ""
+        if not isinstance(commit, str) or not lcache.COMMIT_RE.match(commit):
+            commit = ""
+        checked_at = r.get("checked_at")
+        if not isinstance(checked_at, int) or isinstance(checked_at, bool):
+            checked_at = now
+        model = r.get("model") if isinstance(r.get("model"), str) and r.get("model") else None
+        rec = _pass_record(lens, fp, agent, model, commit, checked_at)
+        files[pp] = json.dumps(rec, indent=1, sort_keys=True) + "\n"
+    return files
+
+
 def cmd_cache(ctx: Ctx, args) -> int:
     c, root, remote = args.cache_cmd, ctx.root, ctx.remote
     try:
@@ -437,7 +578,7 @@ def cmd_cache(ctx: Ctx, args) -> int:
             if not branch:
                 sys.exit("lensmd: no branch (detached HEAD?); pass --branch")
             if args.from_report:
-                files = _caches_from_report(args.from_report)
+                files = {**_caches_from_report(args.from_report), **_passes_from_report(args.from_report)}
                 result = lcache.push_files(root, remote, branch, files) if files else "nothing to push"
             else:
                 result = lcache.push_local(root, remote, branch)
@@ -448,7 +589,7 @@ def cmd_cache(ctx: Ctx, args) -> int:
             protected = {ctx.base, "main", "master"}
             print(f"{args.branch}: {lcache.drop(root, remote, args.branch, protected, args.force)}")
         elif c == "gc":
-            live = {l.cache_path for l in ctx.lenses}
+            live = {l.cache_path for l in ctx.lenses} | {l.pass_path for l in ctx.lenses}
             for line in lcache.gc(root, remote, ctx.base, live, args.dry_run) or ["nothing to do"]:
                 print(line)
     except lcache.CacheError as e:
@@ -528,10 +669,10 @@ def main(argv: list[str] | None = None) -> int:
         add_range_args(p)
         if name == "check":
             p.add_argument("--agent", help="claude | codex | agy | cmd:<command> (default: $LENS_AGENT or auto)")
-            p.add_argument("--model")
+            p.add_argument("--model", help="model override (default: $LENS_MODEL)")
             p.add_argument("-j", "--jobs", type=int, default=4)
             p.add_argument("--timeout", type=int, default=900, help="seconds per lens")
-            p.add_argument("--force", action="store_true", help="ignore the local pass cache")
+            p.add_argument("--force", action="store_true", help="ignore cached passes (local and remote)")
             p.add_argument("--no-write-cache", dest="write_cache", action="store_false",
                            help="don't record the agent's refreshed cache in the local cache ref")
             p.add_argument("--offline", action="store_true", help="don't fetch remote lens caches")
