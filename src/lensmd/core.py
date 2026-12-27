@@ -53,7 +53,7 @@ def _strip_comment(line: str) -> str:
     return line.rstrip()
 
 
-def parse_frontmatter(text: str) -> tuple[dict, str]:
+def parse_frontmatter(text: str) -> tuple[dict[str, str | list[str]], str]:
     """Split ``text`` into (frontmatter dict, body).
 
     Supported subset: ``key: value``, ``key: [a, b]`` and block lists::
@@ -71,7 +71,7 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
     if end is None:
         raise LensError("frontmatter starts with '---' but is never closed")
 
-    data: dict = {}
+    data: dict[str, str | list[str]] = {}
     current_list_key: str | None = None
     for lineno, raw in enumerate(lines[1:end], start=2):
         line = _strip_comment(raw.rstrip("\n"))

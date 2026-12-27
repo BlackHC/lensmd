@@ -12,8 +12,11 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from . import git
+from .cache import (Citation, EvidenceItem, PassRecord, Staleness, WitnessRecord, banner_commit,
+                    describe_staleness, sanitize_evidence, staleness)
 from .core import LENS_SUFFIX, Lens, is_lens_metadata
 
 MAX_DIFF_CHARS = 60_000
@@ -335,9 +338,6 @@ def render_cache(lens: Lens, body: str, commit: str) -> str:
     return CACHE_BANNER.format(lens=lens.path, commit=commit[:12]) + strip_banner(body.strip()) + "\n"
 
 
-from .cache import banner_commit, describe_staleness, staleness  # noqa: E402,F401
-
-
 def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
                  base: str | None, head: str | None,
                  cache: tuple[str, str] | None = None) -> str:
@@ -349,8 +349,8 @@ def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
         text, source = cache
         st = staleness(root, text, lens)
         cache_block = (f"\n{describe_staleness(st)}\n\n"
-                       f"<cache source=\"{source}\" computed-at-commit=\"{st['commit'] or 'unknown'}\" "
-                       f"freshness=\"{st['status']}\">\n"
+                       f"<cache source=\"{source}\" computed-at-commit=\"{st.commit or 'unknown'}\" "
+                       f"freshness=\"{st.status}\">\n"
                        f"{strip_banner(text).rstrip()}\n</cache>")
     else:
         cache_block = "\n(no cache yet)"
@@ -396,57 +396,27 @@ def _diff_context(root: Path, a: Affected | None, lens: Lens, base: str | None,
     return reasons, instructions, diff, diff_desc
 
 
-def sanitize_evidence(raw_evidence) -> list[dict] | None:
-    """Validate and normalize a prover's `evidence` list, or return None if invalid."""
-    if not isinstance(raw_evidence, list) or not raw_evidence:
-        return None
-    cleaned: list[dict] = []
-    for item in raw_evidence:
-        if not isinstance(item, dict):
-            return None
-        claim = item.get("claim")
-        reasoning = item.get("reasoning")
-        citations = item.get("citations")
-        if not isinstance(claim, str) or not claim.strip():
-            return None
-        if not isinstance(reasoning, str) or not reasoning.strip():
-            return None
-        if not isinstance(citations, list) or not citations:
-            return None
-        clean_cites: list[dict] = []
-        for c in citations:
-            if not isinstance(c, dict):
-                return None
-            f = c.get("file")
-            s = c.get("start_line")
-            e = c.get("end_line")
-            if not isinstance(f, str) or not f or f.startswith("/") or "\\" in f or ".." in f.split("/"):
-                return None
-            if (not isinstance(s, int) or isinstance(s, bool)
-                    or not isinstance(e, int) or isinstance(e, bool)):
-                return None
-            if s < 1 or e < s:
-                return None
-            clean_cites.append({"file": f, "start_line": s, "end_line": e})
-        cleaned.append({"claim": claim.strip(), "citations": clean_cites, "reasoning": reasoning.strip()})
-    return cleaned
+@dataclass(frozen=True)
+class HydratedWitness:
+    excerpts: str
+    evidence: tuple[EvidenceItem, ...]
 
 
 def hydrate_witness(root: Path, lens: Lens, files: list[str],
-                    witness: dict) -> tuple[str, list[dict]] | None:
+                    witness: WitnessRecord) -> HydratedWitness | None:
     """Deterministically validate a witness and re-read cited lines from the repo.
 
     Only files in ``lens.scope_files(files)`` (the exact fingerprinted,
     non-ignored in-scope set) may be cited — never ``.git/*``, gitignored
-    files, out-of-scope paths, or symlink escapes. Returns
-    ``(excerpts_text, sanitized_evidence)`` or ``None`` if invalid (caller
-    should escalate to a full check).
+    files, out-of-scope paths, or symlink escapes. Returns a
+    ``HydratedWitness`` or ``None`` if invalid (caller should escalate to a
+    full check).
     """
-    if not isinstance(witness, dict):
+    if not isinstance(witness, WitnessRecord):
         return None
-    if witness.get("verdict") != "pass" or witness.get("lens") != lens.path:
+    if witness.verdict != "pass" or witness.lens != lens.path:
         return None
-    evidence = sanitize_evidence(witness.get("evidence"))
+    evidence = sanitize_evidence(witness.evidence)
     if not evidence:
         return None
 
@@ -456,11 +426,13 @@ def hydrate_witness(root: Path, lens: Lens, files: list[str],
     file_lines: dict[str, list[str]] = {}
     seen_ranges: set[tuple[str, int, int]] = set()
     blocks: list[str] = []
+    clamped_evidence: list[EvidenceItem] = []
     total_chars = 0
 
     for item in evidence:
-        for cite in item["citations"]:
-            rel = cite["file"]
+        clamped_cites: list[Citation] = []
+        for cite in item.citations:
+            rel = cite.file
             if rel not in scoped:
                 return None
             if rel not in file_lines:
@@ -481,11 +453,11 @@ def hydrate_witness(root: Path, lens: Lens, files: list[str],
                 except (OSError, UnicodeDecodeError):
                     return None
             lines = file_lines[rel]
-            start = cite["start_line"]
+            start = cite.start_line
             if start > len(lines):
                 return None
-            end = min(cite["end_line"], len(lines))
-            cite["end_line"] = end
+            end = min(cite.end_line, len(lines))
+            clamped_cites.append(Citation(file=rel, start_line=start, end_line=end))
             key = (rel, start, end)
             if key in seen_ranges:
                 continue
@@ -498,24 +470,30 @@ def hydrate_witness(root: Path, lens: Lens, files: list[str],
             if total_chars > MAX_WITNESS_CHARS:
                 return None
             blocks.append(block)
+        clamped_evidence.append(EvidenceItem(
+            claim=item.claim, citations=tuple(clamped_cites), reasoning=item.reasoning,
+        ))
 
-    return ("\n\n".join(blocks) if blocks else "(no file excerpts cited)"), evidence
+    return HydratedWitness(
+        excerpts="\n\n".join(blocks) if blocks else "(no file excerpts cited)",
+        evidence=tuple(clamped_evidence),
+    )
 
 
 def build_witness_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
-                         base: str | None, head: str | None, witness: dict,
-                         excerpts: str, evidence: list[dict]) -> str:
+                         base: str | None, head: str | None, witness: WitnessRecord,
+                         hydrated: HydratedWitness) -> str:
     scoped = lens.scope_files(files)
     reasons, instructions, diff, diff_desc = _diff_context(root, a, lens, base, head)
     listing = "\n".join(f"- {f}" for f in scoped[:MAX_SCOPE_LIST])
     if len(scoped) > MAX_SCOPE_LIST:
         listing += f"\n- ... and {len(scoped) - MAX_SCOPE_LIST} more"
-    prover_agent = witness.get("agent") or "unknown"
-    prover_model = witness.get("model")
-    prover = f"{prover_agent}/{prover_model}" if prover_model else str(prover_agent)
+    prover_agent = witness.agent or "unknown"
+    prover_model = witness.model
+    prover = f"{prover_agent}/{prover_model}" if prover_model else prover_agent
     payload = {
-        "summary": witness.get("summary") or "",
-        "evidence": evidence,
+        "summary": witness.summary,
+        "evidence": [e.to_json() for e in hydrated.evidence],
     }
     return WITNESS_PROMPT_TEMPLATE.format(
         lens_path=lens.path,
@@ -529,7 +507,7 @@ def build_witness_prompt(root: Path, a: Affected | None, lens: Lens, files: list
         scope_files=listing or "(none)",
         diff_desc=diff_desc,
         diff=diff.strip() or "(no diff)",
-        excerpts=excerpts,
+        excerpts=hydrated.excerpts,
         prover=prover,
         witness_json=json.dumps(payload, indent=1),
         schema=json.dumps(WITNESS_VERDICT_SCHEMA, indent=1),
@@ -541,12 +519,112 @@ def build_witness_prompt(root: Path, a: Affected | None, lens: Lens, files: list
 # --------------------------------------------------------------------------- #
 
 
+@dataclass(frozen=True)
+class Finding:
+    severity: str
+    kind: str = ""
+    claim: str = ""
+    file: str | None = None
+    line: int | None = None
+    explanation: str = ""
+    suggestion: str = ""
+
+    @classmethod
+    def from_json(cls, data: object) -> Finding | None:
+        if isinstance(data, cls):
+            return data
+        if not isinstance(data, dict):
+            return None
+        severity = data.get("severity")
+        if severity is None:
+            severity = ""
+        elif not isinstance(severity, str):
+            return None
+        kind = data.get("kind")
+        if kind is None:
+            kind = ""
+        elif not isinstance(kind, str):
+            return None
+        claim = data.get("claim")
+        if claim is None:
+            claim = ""
+        elif not isinstance(claim, str):
+            return None
+        file = data.get("file")
+        if file is not None and not isinstance(file, str):
+            return None
+        line = data.get("line")
+        if line is not None and (not isinstance(line, int) or isinstance(line, bool)):
+            return None
+        explanation = data.get("explanation")
+        if explanation is None:
+            explanation = ""
+        elif not isinstance(explanation, str):
+            return None
+        suggestion = data.get("suggestion")
+        if suggestion is None:
+            suggestion = ""
+        elif not isinstance(suggestion, str):
+            return None
+        return cls(
+            severity=severity,
+            kind=kind,
+            claim=claim,
+            file=file,
+            line=line,
+            explanation=explanation,
+            suggestion=suggestion,
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "severity": self.severity,
+            "kind": self.kind,
+            "claim": self.claim,
+            "file": self.file,
+            "line": self.line,
+            "explanation": self.explanation,
+            "suggestion": self.suggestion,
+        }
+
+
+@dataclass(frozen=True)
+class Usage:
+    turns: int | None = None
+    input_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    cache_creation_tokens: int | None = None
+    output_tokens: int | None = None
+    thinking_tokens: int | None = None
+    total_tokens: int | None = None
+    cost_usd: float | None = None
+
+    def __bool__(self) -> bool:
+        return any(v is not None for v in (
+            self.turns, self.input_tokens, self.cached_input_tokens,
+            self.cache_creation_tokens, self.output_tokens,
+            self.thinking_tokens, self.total_tokens, self.cost_usd,
+        ))
+
+    def to_json(self) -> dict[str, int | float]:
+        out: dict[str, int | float] = {}
+        for k in (
+            "turns", "input_tokens", "cached_input_tokens",
+            "cache_creation_tokens", "output_tokens",
+            "thinking_tokens", "total_tokens", "cost_usd",
+        ):
+            v = getattr(self, k)
+            if v is not None:
+                out[k] = v
+        return out
+
+
 @dataclass
 class Result:
     lens: str
     verdict: str  # pass | fail | uncertain | error | escalate
     summary: str
-    findings: list = field(default_factory=list)
+    findings: list[Finding] = field(default_factory=list)
     cache: str = ""
     cache_path: str = ""
     raw: str = ""
@@ -559,15 +637,34 @@ class Result:
     verified_by: str = ""  # "" | "cache" | "witness"
     judge_model: str | None = None
     judge_effort: str | None = None
-    evidence: list = field(default_factory=list)
+    evidence: list[EvidenceItem] = field(default_factory=list)
     duration_s: float = 0.0
-    usage: dict = field(default_factory=dict)
+    usage: Usage = field(default_factory=Usage)
 
-    def to_json(self) -> dict:
-        return {k: v for k, v in self.__dict__.items() if k != "raw"}
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "lens": self.lens,
+            "verdict": self.verdict,
+            "summary": self.summary,
+            "findings": [f.to_json() for f in self.findings],
+            "cache": self.cache,
+            "cache_path": self.cache_path,
+            "agent": self.agent,
+            "model": self.model,
+            "effort": self.effort,
+            "fingerprint": self.fingerprint,
+            "commit": self.commit,
+            "cached": self.cached,
+            "verified_by": self.verified_by,
+            "judge_model": self.judge_model,
+            "judge_effort": self.judge_effort,
+            "evidence": [e.to_json() for e in self.evidence],
+            "duration_s": self.duration_s,
+            "usage": self.usage.to_json(),
+        }
 
 
-def extract_json(text: str) -> dict | None:
+def extract_json(text: str) -> dict[str, Any] | None:
     """Find the verdict object in an agent's free-text answer."""
     text = text.strip()
     fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
@@ -581,41 +678,57 @@ def extract_json(text: str) -> dict | None:
     return None
 
 
-def to_result(lens: Lens, obj: dict | None, raw: str) -> Result:
+def _parse_findings(raw_findings: object) -> list[Finding] | None:
+    if raw_findings is None:
+        return []
+    if not isinstance(raw_findings, list):
+        return None
+    parsed: list[Finding] = []
+    for item in raw_findings:
+        f = Finding.from_json(item)
+        if f is None:
+            return None
+        parsed.append(f)
+    return parsed
+
+
+def to_result(lens: Lens, obj: dict[str, Any] | None, raw: str) -> Result:
     """Fail closed: anything we can't parse is an error, never a pass."""
     if obj is None:
         return Result(lens.path, "error", "could not parse agent output", raw=raw)
     verdict = obj.get("verdict")
-    findings = obj.get("findings") or []
     if verdict not in ("pass", "fail", "uncertain"):
         return Result(lens.path, "error", f"invalid verdict {verdict!r}", raw=raw)
-    if not isinstance(findings, list) or not all(isinstance(f, dict) for f in findings):
+    findings = _parse_findings(obj.get("findings"))
+    if findings is None:
         return Result(lens.path, "error", "malformed findings in agent output", raw=raw)
-    evidence = obj.get("evidence")
-    if evidence is None:
-        evidence = []
-    elif not isinstance(evidence, list) or not all(isinstance(e, dict) for e in evidence):
+    raw_evidence = obj.get("evidence")
+    if raw_evidence is None:
+        evidence: list[EvidenceItem] = []
+    elif not isinstance(raw_evidence, list) or not all(isinstance(e, (dict, EvidenceItem)) for e in raw_evidence):
         return Result(lens.path, "error", "malformed evidence in agent output", raw=raw)
-    if verdict == "pass" and any(f.get("severity") == "error" for f in findings):
+    else:
+        evidence = sanitize_evidence(raw_evidence) or []
+    if verdict == "pass" and any(f.severity == "error" for f in findings):
         verdict = "fail"  # don't trust a pass that reports errors
     return Result(lens.path, verdict, obj.get("summary", ""), findings,
                   obj.get("cache", ""), raw=raw, evidence=evidence)
 
 
-def to_witness_result(lens: Lens, obj: dict | None, raw: str) -> Result:
+def to_witness_result(lens: Lens, obj: dict[str, Any] | None, raw: str) -> Result:
     """Parse a tool-free witness judge answer; fail closed by escalating."""
     if obj is None:
         return Result(lens.path, "escalate", "could not parse witness judge output",
                       raw=raw, verified_by="witness")
     verdict = obj.get("verdict")
-    findings = obj.get("findings") or []
     if verdict not in ("pass", "fail", "escalate"):
         return Result(lens.path, "escalate", f"invalid witness judge verdict {verdict!r}",
                       raw=raw, verified_by="witness")
-    if not isinstance(findings, list) or not all(isinstance(f, dict) for f in findings):
+    findings = _parse_findings(obj.get("findings"))
+    if findings is None:
         return Result(lens.path, "escalate", "malformed findings in witness judge output",
                       raw=raw, verified_by="witness")
-    if verdict == "pass" and any(f.get("severity") == "error" for f in findings):
+    if verdict == "pass" and any(f.severity == "error" for f in findings):
         verdict = "fail"
     return Result(lens.path, verdict, obj.get("summary", ""), findings,
                   raw=raw, verified_by="witness")
@@ -627,8 +740,8 @@ READ_ONLY_TOOLS = ["Read", "Grep", "Glob"]
 
 
 def run_claude(root: Path, prompt: str, model: str | None, timeout: int, *,
-               schema: dict = VERDICT_SCHEMA, no_tools: bool = False,
-               effort: str | None = None) -> tuple[dict | None, str]:
+               schema: dict[str, Any] = VERDICT_SCHEMA, no_tools: bool = False,
+               effort: str | None = None) -> tuple[dict[str, Any] | None, str]:
     cmd = [
         "claude", "-p",
         "--output-format", "json",
@@ -665,7 +778,7 @@ def run_claude(root: Path, prompt: str, model: str | None, timeout: int, *,
 
 
 def run_codex(root: Path, prompt: str, model: str | None, timeout: int, *,
-              schema: dict = VERDICT_SCHEMA) -> tuple[dict | None, str]:
+              schema: dict[str, Any] = VERDICT_SCHEMA) -> tuple[dict[str, Any] | None, str]:
     with tempfile.TemporaryDirectory() as tmp:
         schema_path = Path(tmp, "schema.json")
         schema_path.write_text(json.dumps(schema))
@@ -695,28 +808,46 @@ class AgentError(Exception):
 # file reads remain allowed by default; writes, shell, MCP, web and .git reads
 # are denied (`.git` otherwise falls into agy's implicit ask bucket, which in
 # headless mode aborts the turn with an empty response).
-AGY_BASE_DENY = [
+AGY_BASE_DENY: tuple[str, ...] = (
     "write_file(*)",
     "command(*)",
     "mcp(*)",
     "read_url(*)",
     "execute_url(*)",
     "read_file(.git)",
-]
-
-AGY_SETTINGS = {
-    "agentMode": "",
-    "toolPermission": "request-review",
-    "allowNonWorkspaceAccess": False,
-    "permissions": {
-        "allow": [],
-        "ask": [],
-        "deny": list(AGY_BASE_DENY),
-    },
-}
+)
 
 
-def _agy_settings(root: Path, *, no_tools: bool = False) -> dict:
+@dataclass(frozen=True)
+class AgyPermissions:
+    allow: tuple[str, ...] = ()
+    ask: tuple[str, ...] = ()
+    deny: tuple[str, ...] = AGY_BASE_DENY
+
+    def to_json(self) -> dict[str, list[str]]:
+        return {"allow": list(self.allow), "ask": list(self.ask), "deny": list(self.deny)}
+
+
+@dataclass(frozen=True)
+class AgySettings:
+    agent_mode: str = ""
+    tool_permission: str = "request-review"
+    allow_non_workspace_access: bool = False
+    permissions: AgyPermissions = field(default_factory=AgyPermissions)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "agentMode": self.agent_mode,
+            "toolPermission": self.tool_permission,
+            "allowNonWorkspaceAccess": self.allow_non_workspace_access,
+            "permissions": self.permissions.to_json(),
+        }
+
+
+AGY_SETTINGS = AgySettings()
+
+
+def _agy_settings(root: Path, *, no_tools: bool = False) -> AgySettings:
     """Build per-repo `agy --settings` with relative and absolute `.git` denies
     (and deny `read_file(*)` as well when ``no_tools=True``)."""
     deny = list(AGY_BASE_DENY)
@@ -743,17 +874,17 @@ def _agy_settings(root: Path, *, no_tools: bool = False) -> dict:
             deny.append(rule)
     if no_tools:
         deny.append("read_file(*)")
-    return {
-        "agentMode": AGY_SETTINGS["agentMode"],
-        "toolPermission": AGY_SETTINGS["toolPermission"],
-        "allowNonWorkspaceAccess": AGY_SETTINGS["allowNonWorkspaceAccess"],
-        "permissions": {"allow": [], "ask": [], "deny": deny},
-    }
+    return AgySettings(
+        agent_mode=AGY_SETTINGS.agent_mode,
+        tool_permission=AGY_SETTINGS.tool_permission,
+        allow_non_workspace_access=AGY_SETTINGS.allow_non_workspace_access,
+        permissions=AgyPermissions(deny=tuple(deny)),
+    )
 
 
-def _extract_agy_result(stdout: str) -> dict | None:
+def _extract_agy_result(stdout: str) -> dict[str, Any] | None:
     """Return the terminal result payload from `agy` stream-json or json output."""
-    result_payload: dict | None = None
+    result_payload: dict[str, Any] | None = None
     for line in stdout.splitlines():
         line = line.strip()
         if not line:
@@ -771,7 +902,7 @@ def _extract_agy_result(stdout: str) -> dict | None:
     return result_payload
 
 
-def _format_denied_actions(denied: list) -> str:
+def _format_denied_actions(denied: list[Any]) -> str:
     parts = []
     for item in denied:
         if isinstance(item, dict):
@@ -783,7 +914,7 @@ def _format_denied_actions(denied: list) -> str:
     return ", ".join(parts)
 
 
-def _parse_agy_stream(stdout: str) -> dict | None:
+def _parse_agy_stream(stdout: str) -> dict[str, Any] | None:
     """Extract the verdict object from `agy --output-format stream-json` (or `json`)."""
     result_payload = _extract_agy_result(stdout)
     if result_payload is None:
@@ -798,13 +929,13 @@ def _parse_agy_stream(stdout: str) -> dict | None:
 
 
 def run_agy(root: Path, prompt: str, model: str | None, timeout: int, *,
-            schema: dict = VERDICT_SCHEMA, no_tools: bool = False,
-            effort: str | None = None) -> tuple[dict | None, str]:
+            schema: dict[str, Any] = VERDICT_SCHEMA, no_tools: bool = False,
+            effort: str | None = None) -> tuple[dict[str, Any] | None, str]:
     with tempfile.TemporaryDirectory() as tmp:
         schema_path = Path(tmp, "schema.json")
         schema_path.write_text(json.dumps(schema))
         settings = Path(tmp, "settings.json")
-        settings.write_text(json.dumps(_agy_settings(root, no_tools=no_tools)))
+        settings.write_text(json.dumps(_agy_settings(root, no_tools=no_tools).to_json()))
         cmd = [
             "agy",
             "--input-format", "stream-json",
@@ -876,78 +1007,69 @@ def detect_agent() -> str:
     raise ValueError("no agent found: install claude, codex or agy, or pass --agent")
 
 
-def _num(val, *, as_float: bool = False):
-    if isinstance(val, bool) or val is None:
+def _int(val: object) -> int | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
-    if isinstance(val, (int, float)):
-        return float(val) if as_float else int(val)
-    return None
+    return int(val)
 
 
-def _extract_claude_usage(stdout: str) -> dict:
+def _float(val: object) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    return float(val)
+
+
+def _extract_claude_usage(stdout: str) -> Usage:
     try:
         envelope = json.loads(stdout)
     except json.JSONDecodeError:
-        return {}
+        return Usage()
     if not isinstance(envelope, dict):
-        return {}
+        return Usage()
     u = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
-    out: dict = {}
-    for src, dst in (
-        ("input_tokens", "input_tokens"),
-        ("cache_read_input_tokens", "cached_input_tokens"),
-        ("cache_creation_input_tokens", "cache_creation_tokens"),
-        ("output_tokens", "output_tokens"),
-    ):
-        v = _num(u.get(src))
-        if v is not None:
-            out[dst] = v
-    turns = _num(envelope.get("num_turns"))
-    if turns is not None:
-        out["turns"] = turns
-    cost = _num(envelope.get("total_cost_usd"), as_float=True)
-    if cost is not None:
-        out["cost_usd"] = round(cost, 6)
-    return out
+    cost = _float(envelope.get("total_cost_usd"))
+    return Usage(
+        turns=_int(envelope.get("num_turns")),
+        input_tokens=_int(u.get("input_tokens")),
+        cached_input_tokens=_int(u.get("cache_read_input_tokens")),
+        cache_creation_tokens=_int(u.get("cache_creation_input_tokens")),
+        output_tokens=_int(u.get("output_tokens")),
+        cost_usd=round(cost, 6) if cost is not None else None,
+    )
 
 
-def _extract_agy_usage(stdout: str) -> dict:
+def _extract_agy_usage(stdout: str) -> Usage:
     payload = _extract_agy_result(stdout)
     if not isinstance(payload, dict):
-        return {}
+        return Usage()
     u = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
-    out: dict = {}
-    inp = _num(u.get("input_tokens"))
-    if inp is not None:
-        out["input_tokens"] = inp
+    cached: int | None = None
     for key in ("cache_read_tokens", "cached_input_tokens", "cache_read_input_tokens"):
-        cached = _num(u.get(key))
+        cached = _int(u.get(key))
         if cached is not None:
-            out["cached_input_tokens"] = cached
             break
-    for key in ("output_tokens", "thinking_tokens", "total_tokens"):
-        v = _num(u.get(key))
-        if v is not None:
-            out[key] = v
-    turns = _num(payload.get("num_turns"))
-    if turns is not None:
-        out["turns"] = turns
-    cost = _num(payload.get("total_cost_usd"), as_float=True)
-    if cost is not None:
-        out["cost_usd"] = round(cost, 6)
-    return out
+    cost = _float(payload.get("total_cost_usd"))
+    return Usage(
+        turns=_int(payload.get("num_turns")),
+        input_tokens=_int(u.get("input_tokens")),
+        cached_input_tokens=cached,
+        output_tokens=_int(u.get("output_tokens")),
+        thinking_tokens=_int(u.get("thinking_tokens")),
+        total_tokens=_int(u.get("total_tokens")),
+        cost_usd=round(cost, 6) if cost is not None else None,
+    )
 
 
-def extract_usage(agent: str, raw: str) -> dict:
+def extract_usage(agent: str, raw: str) -> Usage:
     """Extract normalized token/turn/cost usage from a backend's raw output."""
     if not raw:
-        return {}
+        return Usage()
     stdout = raw.split("\n[stderr]\n", 1)[0]
     if agent == "claude":
         return _extract_claude_usage(stdout)
     if agent == "agy":
         return _extract_agy_usage(stdout)
-    return {}
+    return Usage()
 
 
 def _fmt_tok(n: int) -> str:
@@ -958,17 +1080,17 @@ def _fmt_tok(n: int) -> str:
     return str(n)
 
 
-def format_usage(usage: dict) -> str:
-    """Render a normalized usage dict as a compact one-line summary."""
+def format_usage(usage: Usage) -> str:
+    """Render a normalized Usage record as a compact one-line summary."""
     if not usage:
         return ""
     parts: list[str] = []
-    if usage.get("turns") is not None:
-        t = usage["turns"]
+    if usage.turns is not None:
+        t = usage.turns
         parts.append(f"{t} turn" if t == 1 else f"{t} turns")
-    in_tok = usage.get("input_tokens")
-    cached_tok = usage.get("cached_input_tokens")
-    cache_write = usage.get("cache_creation_tokens")
+    in_tok = usage.input_tokens
+    cached_tok = usage.cached_input_tokens
+    cache_write = usage.cache_creation_tokens
     if in_tok is not None or cached_tok or cache_write:
         in_str = f"{_fmt_tok(in_tok or 0)} in"
         cache_bits: list[str] = []
@@ -979,33 +1101,35 @@ def format_usage(usage: dict) -> str:
         if cache_bits:
             in_str += f" ({', '.join(cache_bits)})"
         parts.append(in_str)
-    out_tok = usage.get("output_tokens")
-    think_tok = usage.get("thinking_tokens")
+    out_tok = usage.output_tokens
+    think_tok = usage.thinking_tokens
     if out_tok is not None:
         out_str = f"{_fmt_tok(out_tok)} out"
         if think_tok:
             out_str += f" ({_fmt_tok(think_tok)} think)"
         parts.append(out_str)
-    if usage.get("cost_usd") is not None:
-        parts.append(f"${usage['cost_usd']:.2f}")
+    if usage.cost_usd is not None:
+        parts.append(f"${usage.cost_usd:.2f}")
     return ", ".join(parts)
 
 
-def sum_usage(results: list[Result]) -> dict:
+def sum_usage(results: list[Result]) -> Usage:
     """Aggregate numeric usage metrics across multiple Results."""
-    total: dict = {}
-    int_keys = ("turns", "input_tokens", "cached_input_tokens",
-                "cache_creation_tokens", "output_tokens", "thinking_tokens", "total_tokens")
-    for r in results:
-        u = r.usage or {}
-        for k in int_keys:
-            v = _num(u.get(k))
-            if v is not None:
-                total[k] = total.get(k, 0) + v
-        c = _num(u.get("cost_usd"), as_float=True)
-        if c is not None:
-            total["cost_usd"] = round(total.get("cost_usd", 0.0) + c, 6)
-    return total
+    def add_int(attr: str) -> int | None:
+        vals = [getattr(r.usage, attr) for r in results if getattr(r.usage, attr) is not None]
+        return sum(vals) if vals else None
+
+    costs = [r.usage.cost_usd for r in results if r.usage.cost_usd is not None]
+    return Usage(
+        turns=add_int("turns"),
+        input_tokens=add_int("input_tokens"),
+        cached_input_tokens=add_int("cached_input_tokens"),
+        cache_creation_tokens=add_int("cache_creation_tokens"),
+        output_tokens=add_int("output_tokens"),
+        thinking_tokens=add_int("thinking_tokens"),
+        total_tokens=add_int("total_tokens"),
+        cost_usd=round(sum(costs), 6) if costs else None,
+    )
 
 
 EFFORT_AGENTS = {"claude", "agy"}

@@ -9,10 +9,12 @@ import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from . import __version__, cache as lcache, git
-from .check import (Affected, Result, affected_lenses, banner_commit, build_prompt,
+from .cache import PassRecord, WitnessRecord
+from .check import (Affected, HydratedWitness, Result, affected_lenses, banner_commit, build_prompt,
                     build_witness_prompt, deleted_lenses, detect_agent, format_usage,
                     hydrate_witness, render_cache, sanitize_evidence, strip_banner, sum_usage,
                     uncovered_changes, verify, verify_witness)
@@ -28,69 +30,17 @@ def _agent_label(agent: str, model: str | None, effort: str | None = None) -> st
     return f"{base} ({effort})" if effort else base
 
 
-def _pass_matches(hit: dict | None, fp: str, agent: str, model: str | None, *,
-                  effort: str | None = None, require_ci: bool = False,
-                  judge_model: str | None = None, judge_effort: str | None = None) -> bool:
-    if not isinstance(hit, dict):
-        return False
-    if hit.get("verdict") != "pass" or hit.get("fingerprint") != fp:
-        return False
-    if hit.get("agent") != agent:
-        return False
-    if (hit.get("model") or None) != (model or None):
-        return False
-    if (hit.get("effort") or None) != (effort or None):
-        return False
-    if require_ci:
-        if hit.get("origin") != "ci":
-            return False
-        if hit.get("verified_by") == "witness":
-            if (hit.get("judge_model") or None) != (judge_model or None):
-                return False
-            if (hit.get("judge_effort") or None) != (judge_effort or None):
-                return False
-    return True
+@dataclass(frozen=True)
+class PassHit:
+    record: PassRecord
+    source: str
 
 
-def _pass_record(lens_path: str, fp: str, agent: str, model: str | None,
-                 commit: str, checked_at: int, *, effort: str | None = None,
-                 origin: str = "local", verified_by: str = "",
-                 judge_model: str | None = None, judge_effort: str | None = None) -> dict:
-    rec: dict = {
-        "lens": lens_path,
-        "fingerprint": fp,
-        "verdict": "pass",
-        "agent": agent,
-        "model": model or None,
-        "effort": effort or None,
-        "origin": origin,
-        "checked_at": checked_at,
-    }
-    if commit:
-        rec["commit"] = commit[:12]
-    if verified_by:
-        rec["verified_by"] = verified_by
-    if verified_by == "witness":
-        rec["judge_model"] = judge_model or None
-        rec["judge_effort"] = judge_effort or None
-    return rec
-
-
-def _witness_record(lens_path: str, fp: str, agent: str, model: str | None,
-                    commit: str, checked_at: int, summary: str, evidence: list[dict]) -> dict:
-    rec: dict = {
-        "lens": lens_path,
-        "fingerprint": fp,
-        "verdict": "pass",
-        "agent": agent,
-        "model": model or None,
-        "summary": summary,
-        "evidence": evidence,
-        "checked_at": checked_at,
-    }
-    if commit:
-        rec["commit"] = commit[:12]
-    return rec
+@dataclass(frozen=True)
+class WitnessHit:
+    witness: WitnessRecord
+    hydrated: HydratedWitness
+    ref: str
 
 
 # --------------------------------------------------------------------------- #
@@ -149,55 +99,69 @@ class Ctx:
             print(f"note: could not fetch lens caches ({str(e).splitlines()[0][:120]})",
                   file=sys.stderr)
 
-    def cache_for(self, lens: Lens):
+    def cache_for(self, lens: Lens) -> tuple[str, str] | None:
         return lcache.lookup(self.root, lens.cache_path, self.branch, self.base)
 
-    def pass_entries_for(self, lens: Lens) -> list[tuple[dict, str]]:
+    def pass_entries_for(self, lens: Lens) -> list[tuple[PassRecord, str]]:
         return lcache.lookup_passes(self.root, lens.pass_path, self.branch, self.base)
 
-    def witness_entries_for(self, lens: Lens) -> list[tuple[dict, str]]:
+    def witness_entries_for(self, lens: Lens) -> list[tuple[WitnessRecord, str]]:
         return lcache.lookup_witnesses(self.root, lens.witness_path, self.branch, self.base)
 
-    def find_pass_hit(self, lens: Lens, local_cache: dict, fp: str,
+    def find_pass_hit(self, lens: Lens, local_cache: dict[str, PassRecord], fp: str,
                       agent: str, model: str | None, *,
                       effort: str | None = None,
                       require_ci: bool = False,
                       judge_model: str | None = None,
-                      judge_effort: str | None = None) -> tuple[dict, str] | None:
+                      judge_effort: str | None = None) -> PassHit | None:
         hit = local_cache.get(lens.path)
-        if _pass_matches(hit, fp, agent, model, effort=effort,
-                         require_ci=require_ci, judge_model=judge_model, judge_effort=judge_effort):
-            return hit, "local"
-        for data, ref in self.pass_entries_for(lens):
-            if data.get("lens") and data.get("lens") != lens.path:
+        if hit is not None and hit.matches(
+            fp, agent, model, effort=effort,
+            require_ci=require_ci, judge_model=judge_model, judge_effort=judge_effort,
+        ):
+            return PassHit(record=hit, source="local")
+        for rec, ref in self.pass_entries_for(lens):
+            if rec.lens and rec.lens != lens.path:
                 continue
-            if _pass_matches(data, fp, agent, model, effort=effort,
-                             require_ci=require_ci, judge_model=judge_model, judge_effort=judge_effort):
-                return data, ref
+            if rec.matches(
+                fp, agent, model, effort=effort,
+                require_ci=require_ci, judge_model=judge_model, judge_effort=judge_effort,
+            ):
+                return PassHit(record=rec, source=ref)
         return None
 
-    def find_witness(self, lens: Lens, fp: str) -> tuple[dict, str, list[dict], str] | None:
+    def find_witness(self, lens: Lens, fp: str) -> WitnessHit | None:
         """Find a matching, repo-verified witness for ``lens`` at fingerprint ``fp``."""
-        for data, ref in self.witness_entries_for(lens):
-            if data.get("fingerprint") != fp:
+        for rec, ref in self.witness_entries_for(lens):
+            if rec.fingerprint != fp:
                 continue
-            hydrated = hydrate_witness(self.root, lens, self.files, data)
+            hydrated = hydrate_witness(self.root, lens, self.files, rec)
             if hydrated is not None:
-                excerpts, evidence = hydrated
-                return data, excerpts, evidence, ref
+                return WitnessHit(witness=rec, hydrated=hydrated, ref=ref)
         return None
 
     def pass_cache_path(self) -> Path:
         return git.git_dir(self.root) / "lensmd-pass-cache.json"
 
-    def load_pass_cache(self) -> dict:
+    def load_pass_cache(self) -> dict[str, PassRecord]:
         try:
-            return json.loads(self.pass_cache_path().read_text())
+            raw = json.loads(self.pass_cache_path().read_text())
         except (OSError, json.JSONDecodeError):
             return {}
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, PassRecord] = {}
+        for k, v in raw.items():
+            if not isinstance(k, str):
+                continue
+            rec = PassRecord.from_json(v)
+            if rec is not None:
+                out[k] = rec
+        return out
 
-    def save_pass_cache(self, cache: dict) -> None:
-        self.pass_cache_path().write_text(json.dumps(cache, indent=1, sort_keys=True))
+    def save_pass_cache(self, cache: dict[str, PassRecord]) -> None:
+        payload = {k: v.to_json() for k, v in cache.items()}
+        self.pass_cache_path().write_text(json.dumps(payload, indent=1, sort_keys=True))
 
 
 def resolve_range(ctx: Ctx, args) -> tuple[str, str | None]:
@@ -359,8 +323,8 @@ def cmd_check(ctx: Ctx, args) -> int:
             require_ci=verify_w, judge_model=judge_model, judge_effort=judge_effort,
         )
         if matched:
-            hit, source = matched
-            label = _agent_label(hit.get("agent") or agent, hit.get("model"), hit.get("effort"))
+            hit, source = matched.record, matched.source
+            label = _agent_label(hit.agent or agent, hit.model, hit.effort)
             src_note = "" if source == "local" else f", {source}"
             results.append(Result(
                 lens.path, "pass", f"cached pass ({label}{src_note}, unchanged since)",
@@ -385,9 +349,8 @@ def cmd_check(ctx: Ctx, args) -> int:
             if verify_w and not args.force:
                 found = ctx.find_witness(lens, fp)
                 if found is not None:
-                    witness, excerpts, evidence, wref = found
                     wprompt = build_witness_prompt(
-                        ctx.root, a, lens, ctx.files, base, head, witness, excerpts, evidence,
+                        ctx.root, a, lens, ctx.files, base, head, found.witness, found.hydrated,
                     )
                     if judge_effort:
                         wr = verify_witness(ctx.root, lens, wprompt, agent, judge_model,
@@ -402,7 +365,7 @@ def cmd_check(ctx: Ctx, args) -> int:
                         wr.judge_model = judge_model
                         wr.judge_effort = judge_effort
                         return lens, fp, wr, time.monotonic() - t0
-                    print(f"note: escalating {lens.path} from {wref} to full check ({wr.summary})",
+                    print(f"note: escalating {lens.path} from {found.ref} to full check ({wr.summary})",
                           file=sys.stderr)
             prompt = build_prompt(ctx.root, a, lens, ctx.files, base, head, ctx.cache_for(lens))
             if effort:
@@ -425,21 +388,37 @@ def cmd_check(ctx: Ctx, args) -> int:
                 if r.verdict == "pass":
                     now = int(time.time())
                     origin = "ci" if is_ci else "local"
-                    rec = _pass_record(
-                        lens.path, fp, agent, model, head_commit, now,
-                        effort=effort, origin=origin, verified_by=r.verified_by,
-                        judge_model=getattr(r, "judge_model", None),
-                        judge_effort=getattr(r, "judge_effort", None),
+                    rec = PassRecord(
+                        lens=lens.path,
+                        fingerprint=fp,
+                        verdict="pass",
+                        agent=agent,
+                        model=model or None,
+                        effort=effort or None,
+                        origin=origin,
+                        checked_at=now,
+                        commit=head_commit[:12],
+                        verified_by=r.verified_by,
+                        judge_model=r.judge_model if r.verified_by == "witness" else None,
+                        judge_effort=r.judge_effort if r.verified_by == "witness" else None,
                     )
                     cache[lens.path] = rec
-                    snapshot_updates[lens.pass_path] = json.dumps(rec, indent=1, sort_keys=True) + "\n"
+                    snapshot_updates[lens.pass_path] = json.dumps(rec.to_json(), indent=1, sort_keys=True) + "\n"
                     clean_ev = sanitize_evidence(r.evidence)
                     if clean_ev:
                         r.evidence = clean_ev
-                        wrec = _witness_record(
-                            lens.path, fp, agent, model, head_commit, now, r.summary, clean_ev,
+                        wrec = WitnessRecord(
+                            lens=lens.path,
+                            fingerprint=fp,
+                            verdict="pass",
+                            agent=agent,
+                            model=model or None,
+                            summary=r.summary,
+                            evidence=tuple(clean_ev),
+                            checked_at=now,
+                            commit=head_commit[:12],
                         )
-                        snapshot_updates[lens.witness_path] = json.dumps(wrec, indent=1, sort_keys=True) + "\n"
+                        snapshot_updates[lens.witness_path] = json.dumps(wrec.to_json(), indent=1, sort_keys=True) + "\n"
                 else:
                     cache.pop(lens.path, None)
                 if r.cache.strip() and r.verdict in ("pass", "fail"):
@@ -480,19 +459,19 @@ def _print_result(r: Result, dt: float, verbose: bool) -> None:
     icon = ICON["witness"] if (r.verified_by == "witness" and r.verdict == "pass") else ICON.get(r.verdict, "?")
     print(f"{icon} {r.lens}: {r.verdict} ({meta}) — {r.summary}")
     for f in r.findings:
-        loc = f"{f.get('file')}:{f.get('line')}" if f.get("line") else (f.get("file") or "")
-        print(f"   [{f.get('severity')}/{f.get('kind')}] {loc}")
-        print(f"     claim: {f.get('claim')}")
-        print(f"     {f.get('explanation')}")
-        if f.get("suggestion"):
-            print(f"     suggestion: {f.get('suggestion')}")
+        loc = f"{f.file}:{f.line}" if f.line else (f.file or "")
+        print(f"   [{f.severity}/{f.kind}] {loc}")
+        print(f"     claim: {f.claim}")
+        print(f"     {f.explanation}")
+        if f.suggestion:
+            print(f"     suggestion: {f.suggestion}")
         if os.environ.get("GITHUB_ACTIONS") == "true":
-            level = "error" if f.get("severity") == "error" else "warning"
-            where = f"file={f['file']}" if f.get("file") else f"file={r.lens}"
-            if f.get("line"):
-                where += f",line={f['line']}"
-            msg = gh_escape(f"[{r.lens}] {f.get('claim')}: {f.get('explanation')}")
-            print(f"::{level} {where},title=lens {f.get('kind')}::{msg}")
+            level = "error" if f.severity == "error" else "warning"
+            where = f"file={f.file}" if f.file else f"file={r.lens}"
+            if f.line:
+                where += f",line={f.line}"
+            msg = gh_escape(f"[{r.lens}] {f.claim}: {f.explanation}")
+            print(f"::{level} {where},title=lens {f.kind}::{msg}")
     if r.verdict == "error" and (verbose or os.environ.get("GITHUB_ACTIONS") == "true"):
         print("   raw agent output (tail):\n" + r.raw[-3000:])
 
@@ -546,11 +525,11 @@ def _write_reports(args, results: list[Result]) -> None:
                     icon = ICON.get(r.verdict, "?")
                 fh.write(f"### {icon} `{r.lens}` — {r.verdict}\n\n{r.summary}\n\n")
                 for f in r.findings:
-                    loc = f"`{f.get('file')}:{f.get('line')}`" if f.get("file") else ""
-                    fh.write(f"- **{f.get('severity')} / {f.get('kind')}** {loc}\n"
-                             f"  - claim: {f.get('claim')}\n  - {f.get('explanation')}\n")
-                    if f.get("suggestion"):
-                        fh.write(f"  - suggestion: {f.get('suggestion')}\n")
+                    loc = f"`{f.file}:{f.line}`" if f.file else ""
+                    fh.write(f"- **{f.severity} / {f.kind}** {loc}\n"
+                             f"  - claim: {f.claim}\n  - {f.explanation}\n")
+                    if f.suggestion:
+                        fh.write(f"  - suggestion: {f.suggestion}\n")
                 if r.cache.strip():
                     fh.write("\n<details><summary>Proposed lens cache update</summary>\n\n"
                              f"```markdown\n{r.cache.strip()}\n```\n</details>\n\n")
@@ -560,19 +539,19 @@ def cmd_status(ctx: Ctx, args) -> int:
     cache = ctx.load_pass_cache()
     for l in ctx.select(args.lens):
         fp = fingerprint(ctx.root, l, ctx.files)
-        candidates: list[tuple[dict, str]] = []
-        if isinstance(cache.get(l.path), dict):
-            candidates.append((cache[l.path], "local"))
-        for data, ref in ctx.pass_entries_for(l):
-            if data.get("lens") and data.get("lens") != l.path:
+        candidates: list[PassHit] = []
+        if l.path in cache:
+            candidates.append(PassHit(record=cache[l.path], source="local"))
+        for rec, ref in ctx.pass_entries_for(l):
+            if rec.lens and rec.lens != l.path:
                 continue
-            candidates.append((data, ref))
-        fresh = next(((d, src) for d, src in candidates
-                      if d.get("verdict") == "pass" and d.get("fingerprint") == fp), None)
+            candidates.append(PassHit(record=rec, source=ref))
+        fresh = next((c for c in candidates
+                      if c.record.verdict == "pass" and c.record.fingerprint == fp), None)
         if fresh:
-            hit, src = fresh
-            label = _agent_label(hit.get("agent") or "?", hit.get("model"), hit.get("effort"))
-            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(hit.get("checked_at", 0)))
+            hit, src = fresh.record, fresh.source
+            label = _agent_label(hit.agent or "?", hit.model, hit.effort)
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(hit.checked_at))
             src_note = "" if src == "local" else f", {src}"
             state = f"fresh (passed with {label} {when}{src_note})"
         elif candidates:
@@ -688,12 +667,21 @@ def _passes_from_report(path: str) -> dict[str, str]:
         judge_effort = (r.get("judge_effort")
                         if isinstance(r.get("judge_effort"), str) and r.get("judge_effort") else None)
         origin = "ci" if os.environ.get("GITHUB_ACTIONS") == "true" else "local"
-        rec = _pass_record(
-            lens, fp, agent, model, commit, checked_at,
-            effort=effort, origin=origin, verified_by=verified_by,
-            judge_model=judge_model, judge_effort=judge_effort,
+        rec = PassRecord(
+            lens=lens,
+            fingerprint=fp,
+            verdict="pass",
+            agent=agent,
+            model=model,
+            effort=effort,
+            origin=origin,
+            checked_at=checked_at,
+            commit=commit[:12] if commit else "",
+            verified_by=verified_by,
+            judge_model=judge_model if verified_by == "witness" else None,
+            judge_effort=judge_effort if verified_by == "witness" else None,
         )
-        files[pp] = json.dumps(rec, indent=1, sort_keys=True) + "\n"
+        files[pp] = json.dumps(rec.to_json(), indent=1, sort_keys=True) + "\n"
     return files
 
 
@@ -724,8 +712,18 @@ def _witnesses_from_report(path: str) -> dict[str, str]:
             checked_at = now
         model = r.get("model") if isinstance(r.get("model"), str) and r.get("model") else None
         summary = r.get("summary") if isinstance(r.get("summary"), str) else ""
-        rec = _witness_record(lens, fp, agent, model, commit, checked_at, summary, evidence)
-        files[wp] = json.dumps(rec, indent=1, sort_keys=True) + "\n"
+        rec = WitnessRecord(
+            lens=lens,
+            fingerprint=fp,
+            verdict="pass",
+            agent=agent,
+            model=model,
+            summary=summary,
+            evidence=tuple(evidence),
+            checked_at=checked_at,
+            commit=commit[:12] if commit else "",
+        )
+        files[wp] = json.dumps(rec.to_json(), indent=1, sort_keys=True) + "\n"
     return files
 
 

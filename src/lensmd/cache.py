@@ -19,7 +19,9 @@ import re
 import subprocess
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from . import git
 
@@ -181,7 +183,262 @@ def _prefer(root: Path, first: tuple[str, str] | None, second: tuple[str, str] |
     return first or second
 
 
-def staleness(root: Path, text: str | None, scope) -> dict:
+@dataclass(frozen=True)
+class Staleness:
+    commit: str | None
+    status: str  # current | behind | diverged | unknown-commit | no-commit
+    behind: int | None = None
+    changed: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class Citation:
+    file: str
+    start_line: int
+    end_line: int
+
+    def to_json(self) -> dict[str, str | int]:
+        return {"file": self.file, "start_line": self.start_line, "end_line": self.end_line}
+
+
+@dataclass(frozen=True)
+class EvidenceItem:
+    claim: str
+    citations: tuple[Citation, ...]
+    reasoning: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "claim": self.claim,
+            "citations": [c.to_json() for c in self.citations],
+            "reasoning": self.reasoning,
+        }
+
+
+def sanitize_evidence(raw_evidence: object) -> list[EvidenceItem] | None:
+    """Validate and normalize a prover's `evidence` list, or return None if invalid."""
+    if not isinstance(raw_evidence, (list, tuple)) or not raw_evidence:
+        return None
+    cleaned: list[EvidenceItem] = []
+    for item in raw_evidence:
+        if isinstance(item, EvidenceItem):
+            claim = item.claim
+            reasoning = item.reasoning
+            citations: object = item.citations
+        elif isinstance(item, dict):
+            claim = item.get("claim")
+            reasoning = item.get("reasoning")
+            citations = item.get("citations")
+        else:
+            return None
+        if not isinstance(claim, str) or not claim.strip():
+            return None
+        if not isinstance(reasoning, str) or not reasoning.strip():
+            return None
+        if not isinstance(citations, (list, tuple)) or not citations:
+            return None
+        clean_cites: list[Citation] = []
+        for c in citations:
+            if isinstance(c, Citation):
+                f, s, e = c.file, c.start_line, c.end_line
+            elif isinstance(c, dict):
+                f = c.get("file")
+                s = c.get("start_line")
+                e = c.get("end_line")
+            else:
+                return None
+            if not isinstance(f, str) or not f or f.startswith("/") or "\\" in f or ".." in f.split("/"):
+                return None
+            if (not isinstance(s, int) or isinstance(s, bool)
+                    or not isinstance(e, int) or isinstance(e, bool)):
+                return None
+            if s < 1 or e < s:
+                return None
+            clean_cites.append(Citation(file=f, start_line=s, end_line=e))
+        cleaned.append(EvidenceItem(claim=claim.strip(), citations=tuple(clean_cites),
+                                    reasoning=reasoning.strip()))
+    return cleaned
+
+
+@dataclass(frozen=True)
+class PassRecord:
+    lens: str
+    fingerprint: str
+    verdict: str
+    agent: str
+    model: str | None = None
+    effort: str | None = None
+    origin: str = "local"
+    checked_at: int = 0
+    commit: str = ""
+    verified_by: str = ""
+    judge_model: str | None = None
+    judge_effort: str | None = None
+
+    @classmethod
+    def from_json(cls, data: object) -> PassRecord | None:
+        if not isinstance(data, dict):
+            return None
+        lens = data.get("lens")
+        fp = data.get("fingerprint")
+        verdict = data.get("verdict")
+        agent = data.get("agent")
+        if not (isinstance(fp, str) and isinstance(verdict, str) and isinstance(agent, str)):
+            return None
+        if lens is not None and not isinstance(lens, str):
+            return None
+        model = data.get("model")
+        if model is not None and not isinstance(model, str):
+            return None
+        effort = data.get("effort")
+        if effort is not None and not isinstance(effort, str):
+            return None
+        origin = data.get("origin")
+        if origin is None:
+            origin = "local"
+        elif not isinstance(origin, str):
+            return None
+        checked_at = data.get("checked_at", 0)
+        if not isinstance(checked_at, int) or isinstance(checked_at, bool):
+            checked_at = 0
+        commit = data.get("commit")
+        if not isinstance(commit, str):
+            commit = ""
+        verified_by = data.get("verified_by")
+        if not isinstance(verified_by, str):
+            verified_by = ""
+        judge_model = data.get("judge_model")
+        if judge_model is not None and not isinstance(judge_model, str):
+            return None
+        judge_effort = data.get("judge_effort")
+        if judge_effort is not None and not isinstance(judge_effort, str):
+            return None
+        return cls(
+            lens=lens or "",
+            fingerprint=fp,
+            verdict=verdict,
+            agent=agent,
+            model=model or None,
+            effort=effort or None,
+            origin=origin,
+            checked_at=checked_at,
+            commit=commit[:12] if commit else "",
+            verified_by=verified_by,
+            judge_model=judge_model or None,
+            judge_effort=judge_effort or None,
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        rec: dict[str, Any] = {
+            "lens": self.lens,
+            "fingerprint": self.fingerprint,
+            "verdict": self.verdict,
+            "agent": self.agent,
+            "model": self.model or None,
+            "effort": self.effort or None,
+            "origin": self.origin,
+            "checked_at": self.checked_at,
+        }
+        if self.commit:
+            rec["commit"] = self.commit[:12]
+        if self.verified_by:
+            rec["verified_by"] = self.verified_by
+        if self.verified_by == "witness":
+            rec["judge_model"] = self.judge_model or None
+            rec["judge_effort"] = self.judge_effort or None
+        return rec
+
+    def matches(self, fp: str, agent: str, model: str | None, *,
+                effort: str | None = None, require_ci: bool = False,
+                judge_model: str | None = None, judge_effort: str | None = None) -> bool:
+        if self.verdict != "pass" or self.fingerprint != fp:
+            return False
+        if self.agent != agent:
+            return False
+        if (self.model or None) != (model or None):
+            return False
+        if (self.effort or None) != (effort or None):
+            return False
+        if require_ci:
+            if self.origin != "ci":
+                return False
+            if self.verified_by == "witness":
+                if (self.judge_model or None) != (judge_model or None):
+                    return False
+                if (self.judge_effort or None) != (judge_effort or None):
+                    return False
+        return True
+
+
+@dataclass(frozen=True)
+class WitnessRecord:
+    lens: str
+    fingerprint: str
+    verdict: str
+    agent: str
+    model: str | None = None
+    summary: str = ""
+    evidence: tuple[EvidenceItem, ...] = ()
+    checked_at: int = 0
+    commit: str = ""
+
+    @classmethod
+    def from_json(cls, data: object) -> WitnessRecord | None:
+        if not isinstance(data, dict):
+            return None
+        lens = data.get("lens")
+        fp = data.get("fingerprint")
+        verdict = data.get("verdict")
+        agent = data.get("agent")
+        if not (isinstance(lens, str) and isinstance(fp, str)
+                and isinstance(verdict, str) and isinstance(agent, str)):
+            return None
+        model = data.get("model")
+        if model is not None and not isinstance(model, str):
+            return None
+        summary = data.get("summary")
+        if summary is None:
+            summary = ""
+        elif not isinstance(summary, str):
+            return None
+        evidence = sanitize_evidence(data.get("evidence"))
+        if not evidence:
+            return None
+        checked_at = data.get("checked_at", 0)
+        if not isinstance(checked_at, int) or isinstance(checked_at, bool):
+            checked_at = 0
+        commit = data.get("commit")
+        if not isinstance(commit, str):
+            commit = ""
+        return cls(
+            lens=lens,
+            fingerprint=fp,
+            verdict=verdict,
+            agent=agent,
+            model=model or None,
+            summary=summary,
+            evidence=tuple(evidence),
+            checked_at=checked_at,
+            commit=commit[:12] if commit else "",
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        rec: dict[str, Any] = {
+            "lens": self.lens,
+            "fingerprint": self.fingerprint,
+            "verdict": self.verdict,
+            "agent": self.agent,
+            "model": self.model or None,
+            "summary": self.summary,
+            "evidence": [e.to_json() for e in self.evidence],
+            "checked_at": self.checked_at,
+        }
+        if self.commit:
+            rec["commit"] = self.commit[:12]
+        return rec
+
+
+def staleness(root: Path, text: str | None, scope) -> Staleness:
     """How does a cache relate to the code being checked (HEAD + working tree)?
 
     ``scope`` may be a ``Lens`` (matched by ``path`` or ``covers()``) or an
@@ -192,10 +449,10 @@ def staleness(root: Path, text: str | None, scope) -> dict:
     """
     commit = banner_commit(text)
     if not commit:
-        return {"commit": None, "status": "no-commit", "behind": None, "changed": None}
+        return Staleness(commit=None, status="no-commit")
     full = git.run(root, "rev-parse", "-q", "--verify", commit + "^{commit}", check=False).strip()
     if not full:
-        return {"commit": commit, "status": "unknown-commit", "behind": None, "changed": None}
+        return Staleness(commit=commit, status="unknown-commit")
     head = git.run(root, "rev-parse", "HEAD").strip()
     if callable(getattr(scope, "covers", None)):
         def match(p: str) -> bool:
@@ -203,7 +460,7 @@ def staleness(root: Path, text: str | None, scope) -> dict:
     else:
         wanted = set(scope)
         match = wanted.__contains__
-    changed = sorted({p for ch in git.changes(root, full, None) for p in ch.paths if match(p)})
+    changed = tuple(sorted({p for ch in git.changes(root, full, None) for p in ch.paths if match(p)}))
     if full == head:
         status, behind = "current", 0
     elif git.run_ok(root, "merge-base", "--is-ancestor", full, head):
@@ -211,24 +468,24 @@ def staleness(root: Path, text: str | None, scope) -> dict:
         behind = int(git.run(root, "rev-list", "--count", f"{full}..{head}").strip())
     else:
         status, behind = "diverged", None
-    return {"commit": commit, "status": status, "behind": behind, "changed": changed}
+    return Staleness(commit=commit, status=status, behind=behind, changed=changed)
 
 
-def describe_staleness(st: dict, max_files: int = 30) -> str:
-    c = st["commit"]
-    if st["status"] == "no-commit":
+def describe_staleness(st: Staleness, max_files: int = 30) -> str:
+    c = st.commit
+    if st.status == "no-commit":
         return "The cache does not record which commit it describes; treat every detail as unverified."
-    if st["status"] == "unknown-commit":
+    if st.status == "unknown-commit":
         return (f"The cache describes commit {c}, which is not available locally "
                 "(unfetched or rewritten history); treat every detail as unverified.")
-    if st["status"] == "current":
+    if st.status == "current":
         head = f"The cache was computed at the current commit ({c})"
-    elif st["status"] == "behind":
-        head = f"The cache was computed at {c}, {st['behind']} commit(s) behind HEAD"
+    elif st.status == "behind":
+        head = f"The cache was computed at {c}, {st.behind} commit(s) behind HEAD"
     else:
         head = (f"The cache was computed at {c}, which is not an ancestor of HEAD "
                 "(another branch, or history was rewritten)")
-    changed = st["changed"] or []
+    changed = st.changed or ()
     if not changed:
         return head + "; no in-scope file or the lens has changed since."
     listing = ", ".join(f"`{p}`" for p in changed[:max_files])
@@ -256,12 +513,12 @@ def lookup(root: Path, path: str, branch: str | None, base: str) -> tuple[str, s
     return None
 
 
-def _lookup_json(root: Path, path: str, branch: str | None, base: str) -> list[tuple[dict, str]]:
-    """Return parsed JSON records for ``path`` across branch and base refs
+def _lookup_json(root: Path, path: str, branch: str | None, base: str) -> list[tuple[dict[str, Any], str]]:
+    """Return parsed JSON objects for ``path`` across branch and base refs
     (local and fetched, ordered by preference)."""
-    out: list[tuple[dict, str]] = []
+    out: list[tuple[dict[str, Any], str]] = []
     for b in ([branch] if branch else []) + ([base] if base != branch else []):
-        items: list[tuple[str, dict, str]] = []
+        items: list[tuple[str, dict[str, Any], str]] = []
         for ref in (LOCAL_NS + b, ORIGIN_NS + b):
             text = read_file(root, ref, path)
             if text is None:
@@ -278,14 +535,24 @@ def _lookup_json(root: Path, path: str, branch: str | None, base: str) -> list[t
     return out
 
 
-def lookup_passes(root: Path, path: str, branch: str | None, base: str) -> list[tuple[dict, str]]:
+def lookup_passes(root: Path, path: str, branch: str | None, base: str) -> list[tuple[PassRecord, str]]:
     """Return parsed pass records for ``path`` across branch and base refs."""
-    return _lookup_json(root, path, branch, base)
+    out: list[tuple[PassRecord, str]] = []
+    for data, ref in _lookup_json(root, path, branch, base):
+        rec = PassRecord.from_json(data)
+        if rec is not None:
+            out.append((rec, ref))
+    return out
 
 
-def lookup_witnesses(root: Path, path: str, branch: str | None, base: str) -> list[tuple[dict, str]]:
+def lookup_witnesses(root: Path, path: str, branch: str | None, base: str) -> list[tuple[WitnessRecord, str]]:
     """Return parsed witness records for ``path`` across branch and base refs."""
-    return _lookup_json(root, path, branch, base)
+    out: list[tuple[WitnessRecord, str]] = []
+    for data, ref in _lookup_json(root, path, branch, base):
+        rec = WitnessRecord.from_json(data)
+        if rec is not None:
+            out.append((rec, ref))
+    return out
 
 
 def write_local(root: Path, branch: str, files: dict[str, str]) -> str:

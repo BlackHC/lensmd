@@ -14,6 +14,14 @@ in their folder. CI verifies them with an agent on every pull request. Read
 - `.github/workflows/lenses.yml`: the presubmit. Its safety rules live in
   `.github/workflows/presubmit.lens.md`.
 
+## Engineering guidelines
+
+- **Data structures:** prefer `@dataclass` (use `frozen=True` for value types) over
+  `TypedDict`, and `TypedDict` over untyped `dict` for structured records.
+  Reserve plain `dict[K, V]` for genuinely dynamic or homogeneous key-value maps
+  (e.g. path → contents, environment variables) and external JSON/wire boundaries,
+  parsing raw dicts into dataclasses at the boundary.
+
 ## Commands
 
 ```bash
