@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from . import __version__, cache as lcache, git
 from .check import (Affected, Result, affected_lenses, banner_commit, build_prompt,
                     build_witness_prompt, deleted_lenses, detect_agent, format_usage,
-                    hydrate_witness, render_cache, sanitize_evidence, sum_usage,
+                    hydrate_witness, render_cache, sanitize_evidence, strip_banner, sum_usage,
                     uncovered_changes, verify, verify_witness)
 from .core import (CACHE_SUFFIX, LENS_SUFFIX, META_DIR, PASS_SUFFIX, WITNESS_SUFFIX, Lens,
                    LensError, find_lens_paths, fingerprint, load_lens, symlink_escapes)
@@ -712,7 +712,7 @@ def cmd_cache(ctx: Ctx, args) -> int:
                 if hit:
                     st = lcache.staleness(root, hit[0], l)
                     print(f"# {lcache.describe_staleness(st)}")
-                    print(hit[0])
+                    print(strip_banner(hit[0]))
         elif c == "pull":
             lcache.fetch(root, remote)
             print("fetched lens caches")

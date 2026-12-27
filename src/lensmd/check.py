@@ -411,7 +411,7 @@ def sanitize_evidence(raw_evidence) -> list[dict] | None:
             return None
         if not isinstance(reasoning, str) or not reasoning.strip():
             return None
-        if not isinstance(citations, list):
+        if not isinstance(citations, list) or not citations:
             return None
         clean_cites: list[dict] = []
         for c in citations:

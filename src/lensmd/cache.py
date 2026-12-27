@@ -312,16 +312,20 @@ NONINTERACTIVE = {
 }
 
 
-def fetch(root: Path, remote: str = "origin", timeout: float | None = 60) -> None:
-    """Refresh refs/lensmd/origin/* from the server. Never touches local writes,
-    never prompts for credentials, and gives up after ``timeout`` seconds."""
+def _noninteractive_env() -> dict[str, str]:
     env = {**os.environ, **NONINTERACTIVE}
     if "GIT_SSH_COMMAND" in os.environ:  # respect a user's own ssh command, still non-interactive
         user_ssh = os.environ["GIT_SSH_COMMAND"]
         env["GIT_SSH_COMMAND"] = user_ssh if "BatchMode=yes" in user_ssh else f"{user_ssh} -o BatchMode=yes"
+    return env
+
+
+def fetch(root: Path, remote: str = "origin", timeout: float | None = 60) -> None:
+    """Refresh refs/lensmd/origin/* from the server. Never touches local writes,
+    never prompts for credentials, and gives up after ``timeout`` seconds."""
     try:
         git.run(root, "-c", "core.askPass=", "fetch", "-q", "--prune", "--no-tags", remote, FETCH_REFSPEC,
-                env=env, timeout=timeout)
+                env=_noninteractive_env(), timeout=timeout)
     except subprocess.TimeoutExpired as e:
         raise CacheError(f"fetching lens caches from {remote!r} timed out after {timeout}s") from e
     except git.GitError as e:
@@ -362,8 +366,13 @@ def remote_cache_branches(root: Path, remote: str) -> dict[str, str]:
     return refs
 
 
-def _fetch_one(root: Path, remote: str, branch: str, sha: str) -> None:
-    git.run(root, "fetch", "-q", "--no-tags", remote, f"+{REMOTE_NS}{branch}:{ORIGIN_NS}{branch}")
+def _fetch_one(root: Path, remote: str, branch: str, sha: str, timeout: float | None = 60) -> None:
+    try:
+        git.run(root, "-c", "core.askPass=", "fetch", "-q", "--no-tags", remote,
+                f"+{REMOTE_NS}{branch}:{ORIGIN_NS}{branch}",
+                env=_noninteractive_env(), timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise CacheError(f"fetching lens cache for {branch!r} timed out after {timeout}s") from e
     if ref_sha(root, ORIGIN_NS + branch) != sha:
         raise CacheError("remote cache ref moved during fetch")
 

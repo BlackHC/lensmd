@@ -35,10 +35,11 @@ lensmd is the thing that enforces lenses, so it gets one too.
 
 ## Fail closed
 
-- An agent answer that cannot be parsed, or that has an unknown verdict, is an
-  `error`, never a pass. A `pass` that lists any `error`-severity finding is
-  downgraded to `fail`. `lens check` exits non-zero unless every checked lens
-  passed.
+- A full-check agent answer that cannot be parsed, or that has an unknown
+  verdict, is an `error`, never a pass (a witness judge's unparseable or
+  unknown-verdict answer escalates to a full check). A `pass` that lists any
+  `error`-severity finding is downgraded to `fail`. `lens check` exits non-zero
+  unless every checked lens passed.
 
 ## Agents are read-only
 
@@ -60,8 +61,9 @@ lensmd is the thing that enforces lenses, so it gets one too.
   `.git/*`, `..`, and symlink escapes) before calling the judge without tools
   (`--tools ""` for Claude; `read_file(*)` also denied and
   `--disable-slash-commands` for `agy`). Backends without a tool-free mode
-  (`codex`, `cmd:`), unparseable judge output, invalid witnesses, or an
-  `escalate` verdict fail closed by escalating to a full agentic check.
+  (`codex`, `cmd:`), unparseable or unknown-verdict judge output, invalid
+  witnesses, or an `escalate` verdict fail closed by escalating to a full
+  agentic check.
 - `lensmd check` writes into the working tree only the files named by
   `--report`/`--summary`. Its pass cache lives in the git directory and, per
   branch, in the hidden cache refs (never in any branch's tree); cached passes

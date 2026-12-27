@@ -442,6 +442,23 @@ def test_fetch_forces_noninteractive_ssh_and_askpass(repo, monkeypatch):
     lcache.fetch(repo, timeout=15)
     assert seen["env"]["GIT_SSH_COMMAND"] == "ssh -o BatchMode=yes -i /tmp/key"
 
+    # _fetch_one also uses the non-interactive env and timeout
+    seen.clear()
+    monkeypatch.setattr(lcache, "ref_sha", lambda r, ref: "abc1234")
+    lcache._fetch_one(repo, "origin", "main", "abc1234", timeout=15)
+    assert seen["args"][:3] == ("-c", "core.askPass=", "fetch")
+    assert seen["env"]["GIT_TERMINAL_PROMPT"] == "0"
+    assert seen["env"]["SSH_ASKPASS_REQUIRE"] == "never"
+
+
+def test_cache_show_strips_banner(repo, capsys):
+    c0 = git.run(repo, "rev-parse", "HEAD").strip()
+    lcache.write_local(repo, "main", {A: banner(c0, "body-only-map")})
+    assert cli.main(["-C", str(repo), "cache", "show"]) == 0
+    out = capsys.readouterr().out
+    assert "body-only-map" in out
+    assert "<!-- lensmd cache" not in out
+
 
 def test_offline_remote_degrades_gracefully(repo, tmp_path, capsys):
     sh(repo, "git", "remote", "add", "origin", str(tmp_path / "does-not-exist.git"))
@@ -978,8 +995,9 @@ def test_hydrate_witness_rehydrates_real_files_and_rejects_escapes(repo):
     assert excerpts.count("### `pkg/api.py:1-3`") == 1
     assert ev[0]["citations"][0]["end_line"] == 3
 
-    # Out-of-scope file, lens file itself, gitignored file, path traversal, out-of-bounds, bool rejected
+    # Out-of-scope file, lens file itself, gitignored file, empty citations, path traversal, out-of-bounds, bool rejected
     for bad in [
+        [],
         [{"file": "other/o.py", "start_line": 1, "end_line": 1}],
         [{"file": "pkg/api.lens.md", "start_line": 1, "end_line": 1}],
         [{"file": "pkg/secret.py", "start_line": 1, "end_line": 1}],
