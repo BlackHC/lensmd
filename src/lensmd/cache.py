@@ -29,6 +29,7 @@ LOCAL_NS = "refs/lensmd/local/"
 FETCH_REFSPEC = f"+{REMOTE_NS}*:{ORIGIN_NS}*"
 CACHE_PATH_RE = re.compile(r"^(?:[^/]+/)*\.lenses/[a-z0-9][a-z0-9._-]*\.cache\.md$")
 PASS_PATH_RE = re.compile(r"^(?:[^/]+/)*\.lenses/[a-z0-9][a-z0-9._-]*\.pass\.json$")
+WITNESS_PATH_RE = re.compile(r"^(?:[^/]+/)*\.lenses/[a-z0-9][a-z0-9._-]*\.witness\.json$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 # Inside a snapshot every file lives under this prefix. GitHub refuses app tokens
@@ -49,8 +50,12 @@ def valid_pass_path(path: str) -> bool:
     return bool(PASS_PATH_RE.match(path)) and ".." not in path.split("/")
 
 
+def valid_witness_path(path: str) -> bool:
+    return bool(WITNESS_PATH_RE.match(path)) and ".." not in path.split("/")
+
+
 def valid_snapshot_path(path: str) -> bool:
-    return valid_cache_path(path) or valid_pass_path(path)
+    return valid_cache_path(path) or valid_pass_path(path) or valid_witness_path(path)
 
 
 # --------------------------------------------------------------------------- #
@@ -110,7 +115,9 @@ def make_snapshot(root: Path, files: dict[str, str], message: str) -> str:
     """Write a parentless commit containing exactly ``files``; return its sha."""
     for p in files:
         if not valid_snapshot_path(p):
-            raise CacheError(f"refusing to store {p!r}: not a .lenses/<name>.cache.md or .pass.json path")
+            raise CacheError(
+                f"refusing to store {p!r}: not a .lenses/<name>.cache.md, .pass.json or .witness.json path"
+            )
     with tempfile.TemporaryDirectory() as tmp:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp, "index"))}
         git.run(root, "read-tree", EMPTY_TREE, env=env)
@@ -249,8 +256,8 @@ def lookup(root: Path, path: str, branch: str | None, base: str) -> tuple[str, s
     return None
 
 
-def lookup_passes(root: Path, path: str, branch: str | None, base: str) -> list[tuple[dict, str]]:
-    """Return parsed pass records for ``path`` across branch and base refs
+def _lookup_json(root: Path, path: str, branch: str | None, base: str) -> list[tuple[dict, str]]:
+    """Return parsed JSON records for ``path`` across branch and base refs
     (local and fetched, ordered by preference)."""
     out: list[tuple[dict, str]] = []
     for b in ([branch] if branch else []) + ([base] if base != branch else []):
@@ -269,6 +276,16 @@ def lookup_passes(root: Path, path: str, branch: str | None, base: str) -> list[
             items.reverse()
         out.extend((data, ref) for _, data, ref in items)
     return out
+
+
+def lookup_passes(root: Path, path: str, branch: str | None, base: str) -> list[tuple[dict, str]]:
+    """Return parsed pass records for ``path`` across branch and base refs."""
+    return _lookup_json(root, path, branch, base)
+
+
+def lookup_witnesses(root: Path, path: str, branch: str | None, base: str) -> list[tuple[dict, str]]:
+    """Return parsed witness records for ``path`` across branch and base refs."""
+    return _lookup_json(root, path, branch, base)
 
 
 def write_local(root: Path, branch: str, files: dict[str, str]) -> str:
@@ -295,16 +312,20 @@ NONINTERACTIVE = {
 }
 
 
-def fetch(root: Path, remote: str = "origin", timeout: float | None = 60) -> None:
-    """Refresh refs/lensmd/origin/* from the server. Never touches local writes,
-    never prompts for credentials, and gives up after ``timeout`` seconds."""
+def _noninteractive_env() -> dict[str, str]:
     env = {**os.environ, **NONINTERACTIVE}
     if "GIT_SSH_COMMAND" in os.environ:  # respect a user's own ssh command, still non-interactive
         user_ssh = os.environ["GIT_SSH_COMMAND"]
         env["GIT_SSH_COMMAND"] = user_ssh if "BatchMode=yes" in user_ssh else f"{user_ssh} -o BatchMode=yes"
+    return env
+
+
+def fetch(root: Path, remote: str = "origin", timeout: float | None = 60) -> None:
+    """Refresh refs/lensmd/origin/* from the server. Never touches local writes,
+    never prompts for credentials, and gives up after ``timeout`` seconds."""
     try:
         git.run(root, "-c", "core.askPass=", "fetch", "-q", "--prune", "--no-tags", remote, FETCH_REFSPEC,
-                env=env, timeout=timeout)
+                env=_noninteractive_env(), timeout=timeout)
     except subprocess.TimeoutExpired as e:
         raise CacheError(f"fetching lens caches from {remote!r} timed out after {timeout}s") from e
     except git.GitError as e:
@@ -345,8 +366,13 @@ def remote_cache_branches(root: Path, remote: str) -> dict[str, str]:
     return refs
 
 
-def _fetch_one(root: Path, remote: str, branch: str, sha: str) -> None:
-    git.run(root, "fetch", "-q", "--no-tags", remote, f"+{REMOTE_NS}{branch}:{ORIGIN_NS}{branch}")
+def _fetch_one(root: Path, remote: str, branch: str, sha: str, timeout: float | None = 60) -> None:
+    try:
+        git.run(root, "-c", "core.askPass=", "fetch", "-q", "--no-tags", remote,
+                f"+{REMOTE_NS}{branch}:{ORIGIN_NS}{branch}",
+                env=_noninteractive_env(), timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise CacheError(f"fetching lens cache for {branch!r} timed out after {timeout}s") from e
     if ref_sha(root, ORIGIN_NS + branch) != sha:
         raise CacheError("remote cache ref moved during fetch")
 

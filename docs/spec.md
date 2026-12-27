@@ -100,8 +100,9 @@ Lens caches never live in any branch's history. They live in hidden git refs:
 | `refs/lensmd/local/<branch>` (local) | your unpushed writes; fetching never touches them |
 
 Inside a snapshot, the cache for `billing/billing.lens.md` is stored at
-`files/billing/.lenses/billing.cache.md` and its pass receipt (when passing)
-at `files/billing/.lenses/billing.pass.json`. The `files/` prefix is needed
+`files/billing/.lenses/billing.cache.md`, its pass receipt (when passing)
+at `files/billing/.lenses/billing.pass.json`, and its proof-carrying witness
+at `files/billing/.lenses/billing.witness.json`. The `files/` prefix is needed
 because GitHub refuses workflow-token pushes of any tree with
 `.github/workflows/*` at its root, even to non-branch refs.
 
@@ -110,12 +111,12 @@ because GitHub refuses workflow-token pushes of any tree with
   base's understanding, accumulates its own while you keep pushing, and never
   fights other branches.
 - **Writing:**
-  - `lensmd check` records refreshed caches and pass receipts in
+  - `lensmd check` records refreshed caches, pass receipts, and witnesses in
     `refs/lensmd/local/<branch>`.
   - `lensmd cache push` publishes them.
-  - In CI, a separate job publishes the caches and pass receipts from the check
-    report to `refs/lensmd/cache/<PR branch>`. That job has no secrets and is
-    non-fatal.
+  - In CI, a separate job publishes caches, pass receipts, and witnesses from
+    the check report to `refs/lensmd/cache/<PR branch>`. That job has no
+    secrets and is non-fatal.
   - Updates are compare-and-swap with retries, and overlay files: concurrent
     writers never lose each other's files.
 - **Lifecycle** (`.github/workflows/lensmd-cache.yml`):
@@ -145,7 +146,7 @@ because GitHub refuses workflow-token pushes of any tree with
 - **Branch naming:** caches are keyed by the *remote* branch name (the
   upstream of your local branch), which is what CI sees.
 
-## Pass cache
+## Pass cache & proof-carrying witnesses
 
 `lensmd check` records `(lens text + in-scope file hashes, agent, model) → pass`
 locally in `.git/lensmd-pass-cache.json` and, per branch, as
@@ -155,3 +156,14 @@ runs—including subsequent pushes to the same PR on ephemeral CI runners—lens
 whose content fingerprint, agent, and model all match a recorded pass are
 skipped (`--force` re-checks them). Neither file is ever committed to any
 branch's tree, so a PR cannot forge a pass by editing files in the repository.
+
+When a passing check also returns structured `evidence` (claim → cited
+in-scope `file:start_line-end_line` ranges + reasoning), `lensmd check` saves
+`<folder>/.lenses/<name>.witness.json` alongside `.pass.json`. With
+`--verify-witness`, CI does not skip on locally pushed pass receipts; instead
+it checks the SHA-256 fingerprint, re-reads every cited line range directly
+from the PR checkout (rejecting out-of-scope paths and symlink escapes), and
+runs a single-shot, tool-free judge (`--judge-model` / `$LENS_JUDGE_MODEL`)
+returning `pass`, `fail`, or `escalate` (which automatically falls back to a
+full agentic check). Once CI verifies a witness, its CI-origin pass receipt
+lets subsequent pushes on unchanged lenses skip with zero tokens.

@@ -12,12 +12,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
 from . import __version__, cache as lcache, git
-from .check import (Affected, Result, affected_lenses, banner_commit, build_prompt, deleted_lenses,
-                    detect_agent, format_usage, render_cache, sum_usage, uncovered_changes, verify)
-from .core import (CACHE_SUFFIX, LENS_SUFFIX, META_DIR, PASS_SUFFIX, Lens, LensError,
-                   find_lens_paths, fingerprint, load_lens, symlink_escapes)
+from .check import (Affected, Result, affected_lenses, banner_commit, build_prompt,
+                    build_witness_prompt, deleted_lenses, detect_agent, format_usage,
+                    hydrate_witness, render_cache, sanitize_evidence, strip_banner, sum_usage,
+                    uncovered_changes, verify, verify_witness)
+from .core import (CACHE_SUFFIX, LENS_SUFFIX, META_DIR, PASS_SUFFIX, WITNESS_SUFFIX, Lens,
+                   LensError, find_lens_paths, fingerprint, load_lens, symlink_escapes)
 
-ICON = {"pass": "✅", "fail": "❌", "uncertain": "⚠️", "error": "💥", "cached": "♻️"}
+ICON = {"pass": "✅", "fail": "❌", "uncertain": "⚠️", "error": "💥", "cached": "♻️", "witness": "⚡"}
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -25,24 +27,55 @@ def _agent_label(agent: str, model: str | None) -> str:
     return f"{agent}/{model}" if model else agent
 
 
-def _pass_matches(hit: dict | None, fp: str, agent: str, model: str | None) -> bool:
+def _pass_matches(hit: dict | None, fp: str, agent: str, model: str | None, *,
+                  require_ci: bool = False, judge_model: str | None = None) -> bool:
     if not isinstance(hit, dict):
         return False
     if hit.get("verdict") != "pass" or hit.get("fingerprint") != fp:
         return False
     if hit.get("agent") != agent:
         return False
-    return (hit.get("model") or None) == (model or None)
+    if (hit.get("model") or None) != (model or None):
+        return False
+    if require_ci:
+        if hit.get("origin") != "ci":
+            return False
+        if hit.get("verified_by") == "witness" and (hit.get("judge_model") or None) != (judge_model or None):
+            return False
+    return True
 
 
 def _pass_record(lens_path: str, fp: str, agent: str, model: str | None,
-                 commit: str, checked_at: int) -> dict:
+                 commit: str, checked_at: int, *, origin: str = "local",
+                 verified_by: str = "", judge_model: str | None = None) -> dict:
     rec: dict = {
         "lens": lens_path,
         "fingerprint": fp,
         "verdict": "pass",
         "agent": agent,
         "model": model or None,
+        "origin": origin,
+        "checked_at": checked_at,
+    }
+    if commit:
+        rec["commit"] = commit[:12]
+    if verified_by:
+        rec["verified_by"] = verified_by
+    if verified_by == "witness":
+        rec["judge_model"] = judge_model or None
+    return rec
+
+
+def _witness_record(lens_path: str, fp: str, agent: str, model: str | None,
+                    commit: str, checked_at: int, summary: str, evidence: list[dict]) -> dict:
+    rec: dict = {
+        "lens": lens_path,
+        "fingerprint": fp,
+        "verdict": "pass",
+        "agent": agent,
+        "model": model or None,
+        "summary": summary,
+        "evidence": evidence,
         "checked_at": checked_at,
     }
     if commit:
@@ -112,16 +145,32 @@ class Ctx:
     def pass_entries_for(self, lens: Lens) -> list[tuple[dict, str]]:
         return lcache.lookup_passes(self.root, lens.pass_path, self.branch, self.base)
 
+    def witness_entries_for(self, lens: Lens) -> list[tuple[dict, str]]:
+        return lcache.lookup_witnesses(self.root, lens.witness_path, self.branch, self.base)
+
     def find_pass_hit(self, lens: Lens, local_cache: dict, fp: str,
-                      agent: str, model: str | None) -> tuple[dict, str] | None:
+                      agent: str, model: str | None, *,
+                      require_ci: bool = False,
+                      judge_model: str | None = None) -> tuple[dict, str] | None:
         hit = local_cache.get(lens.path)
-        if _pass_matches(hit, fp, agent, model):
+        if _pass_matches(hit, fp, agent, model, require_ci=require_ci, judge_model=judge_model):
             return hit, "local"
         for data, ref in self.pass_entries_for(lens):
             if data.get("lens") and data.get("lens") != lens.path:
                 continue
-            if _pass_matches(data, fp, agent, model):
+            if _pass_matches(data, fp, agent, model, require_ci=require_ci, judge_model=judge_model):
                 return data, ref
+        return None
+
+    def find_witness(self, lens: Lens, fp: str) -> tuple[dict, str, list[dict], str] | None:
+        """Find a matching, repo-verified witness for ``lens`` at fingerprint ``fp``."""
+        for data, ref in self.witness_entries_for(lens):
+            if data.get("fingerprint") != fp:
+                continue
+            hydrated = hydrate_witness(self.root, lens, self.files, data)
+            if hydrated is not None:
+                excerpts, evidence = hydrated
+                return data, excerpts, evidence, ref
         return None
 
     def pass_cache_path(self) -> Path:
@@ -276,6 +325,9 @@ def cmd_check(ctx: Ctx, args) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
     model = args.model or os.environ.get("LENS_MODEL") or None
+    verify_w = bool(getattr(args, "verify_witness", False))
+    judge_model = (getattr(args, "judge_model", None)
+                   or os.environ.get("LENS_JUDGE_MODEL") or model)
 
     if not args.offline:
         ctx.fetch_caches()
@@ -285,14 +337,16 @@ def cmd_check(ctx: Ctx, args) -> int:
     todo = []
     for lens, a in targets:
         fp = fingerprint(ctx.root, lens, ctx.files)
-        matched = None if args.force else ctx.find_pass_hit(lens, cache, fp, agent, model)
+        matched = None if args.force else ctx.find_pass_hit(
+            lens, cache, fp, agent, model, require_ci=verify_w, judge_model=judge_model,
+        )
         if matched:
             hit, source = matched
             label = _agent_label(hit.get("agent") or agent, hit.get("model"))
             src_note = "" if source == "local" else f", {source}"
             results.append(Result(
                 lens.path, "pass", f"cached pass ({label}{src_note}, unchanged since)",
-                agent=agent, model=model, fingerprint=fp, cached=True,
+                agent=agent, model=model, fingerprint=fp, cached=True, verified_by="cache",
             ))
             print(f"{ICON['cached']} {lens.path}: unchanged since last pass{src_note} (use --force to re-check)")
             if source != "local":
@@ -303,15 +357,37 @@ def cmd_check(ctx: Ctx, args) -> int:
     if todo:
         head_commit = git.run(ctx.root, "rev-parse", head or "HEAD").strip()
         label = _agent_label(agent, model)
-        print(f"checking {len(todo)} lens(es) with {label}...", file=sys.stderr)
+        mode_note = f" (witness judge: {_agent_label(agent, judge_model)})" if verify_w else ""
+        print(f"checking {len(todo)} lens(es) with {label}{mode_note}...", file=sys.stderr)
 
         def work(item):
             lens, a, fp = item
             t0 = time.monotonic()
+            wr: Result | None = None
+            if verify_w and not args.force:
+                found = ctx.find_witness(lens, fp)
+                if found is not None:
+                    witness, excerpts, evidence, wref = found
+                    wprompt = build_witness_prompt(
+                        ctx.root, a, lens, ctx.files, base, head, witness, excerpts, evidence,
+                    )
+                    wr = verify_witness(ctx.root, lens, wprompt, agent, judge_model, args.timeout)
+                    if wr.verdict in ("pass", "fail"):
+                        # Keep the check's configured model for pass-cache keying and
+                        # attach judge_model via summary/usage metadata.
+                        wr.model = model
+                        wr.judge_model = judge_model
+                        return lens, fp, wr, time.monotonic() - t0
+                    print(f"note: escalating {lens.path} from {wref} to full check ({wr.summary})",
+                          file=sys.stderr)
             prompt = build_prompt(ctx.root, a, lens, ctx.files, base, head, ctx.cache_for(lens))
             r = verify(ctx.root, lens, prompt, agent, model, args.timeout)
+            if wr is not None:
+                r.duration_s = round(r.duration_s + wr.duration_s, 2)
+                r.usage = sum_usage([wr, r])
             return lens, fp, r, time.monotonic() - t0
 
+        is_ci = os.environ.get("GITHUB_ACTIONS") == "true"
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             for lens, fp, r, dt in pool.map(work, todo):
                 r.fingerprint = fp
@@ -320,9 +396,22 @@ def cmd_check(ctx: Ctx, args) -> int:
                 _print_result(r, dt, args.verbose)
                 snapshot_updates: dict[str, str] = {}
                 if r.verdict == "pass":
-                    rec = _pass_record(lens.path, fp, agent, model, head_commit, int(time.time()))
+                    now = int(time.time())
+                    origin = "ci" if is_ci else "local"
+                    rec = _pass_record(
+                        lens.path, fp, agent, model, head_commit, now,
+                        origin=origin, verified_by=r.verified_by,
+                        judge_model=getattr(r, "judge_model", None),
+                    )
                     cache[lens.path] = rec
                     snapshot_updates[lens.pass_path] = json.dumps(rec, indent=1, sort_keys=True) + "\n"
+                    clean_ev = sanitize_evidence(r.evidence)
+                    if clean_ev:
+                        r.evidence = clean_ev
+                        wrec = _witness_record(
+                            lens.path, fp, agent, model, head_commit, now, r.summary, clean_ev,
+                        )
+                        snapshot_updates[lens.witness_path] = json.dumps(wrec, indent=1, sort_keys=True) + "\n"
                 else:
                     cache.pop(lens.path, None)
                 if r.cache.strip() and r.verdict in ("pass", "fail"):
@@ -339,11 +428,14 @@ def cmd_check(ctx: Ctx, args) -> int:
 
     bad = [r for r in results if r.verdict != "pass"]
     n_cached = sum(1 for r in results if r.cached)
+    n_witness = sum(1 for r in results if r.verified_by == "witness" and r.verdict == "pass")
     total_dt = sum(r.duration_s for r in results)
     usage_str = format_usage(sum_usage(results))
     tail_parts = []
     if n_cached:
         tail_parts.append(f"{n_cached} cached")
+    if n_witness:
+        tail_parts.append(f"{n_witness} witness")
     if todo:
         tail_parts.append(f"{len(todo)} checked in {total_dt:.0f}s")
     if usage_str:
@@ -355,8 +447,10 @@ def cmd_check(ctx: Ctx, args) -> int:
 
 def _print_result(r: Result, dt: float, verbose: bool) -> None:
     u = format_usage(r.usage)
-    meta = f"{dt:.0f}s; {u}" if u else f"{dt:.0f}s"
-    print(f"{ICON.get(r.verdict, '?')} {r.lens}: {r.verdict} ({meta}) — {r.summary}")
+    via = "witness, " if r.verified_by == "witness" else ""
+    meta = f"{via}{dt:.0f}s; {u}" if u else f"{via}{dt:.0f}s"
+    icon = ICON["witness"] if (r.verified_by == "witness" and r.verdict == "pass") else ICON.get(r.verdict, "?")
+    print(f"{icon} {r.lens}: {r.verdict} ({meta}) — {r.summary}")
     for f in r.findings:
         loc = f"{f.get('file')}:{f.get('line')}" if f.get("line") else (f.get("file") or "")
         print(f"   [{f.get('severity')}/{f.get('kind')}] {loc}")
@@ -392,6 +486,10 @@ def _write_reports(args, results: list[Result]) -> None:
                     verdict_cell = f"{ICON['cached']} cached pass"
                     time_cell = "—"
                     usage_cell = "—"
+                elif r.verified_by == "witness" and r.verdict == "pass":
+                    verdict_cell = f"{ICON['witness']} witness pass"
+                    time_cell = f"{r.duration_s:.0f}s" if r.duration_s else "—"
+                    usage_cell = format_usage(r.usage) or "—"
                 else:
                     verdict_cell = f"{ICON.get(r.verdict, '?')} {r.verdict}"
                     time_cell = f"{r.duration_s:.0f}s" if r.duration_s else "—"
@@ -399,14 +497,25 @@ def _write_reports(args, results: list[Result]) -> None:
                 fh.write(f"| `{r.lens}` | {verdict_cell} | {time_cell} | {usage_cell} |\n")
             passed = sum(1 for r in results if r.verdict == "pass")
             n_cached = sum(1 for r in results if r.cached)
+            n_witness = sum(1 for r in results if r.verified_by == "witness" and r.verdict == "pass")
             total_dt = sum(r.duration_s for r in results)
             total_usage = format_usage(sum_usage(results)) or "—"
-            cached_note = f" ({n_cached} cached)" if n_cached else ""
+            notes = []
+            if n_cached:
+                notes.append(f"{n_cached} cached")
+            if n_witness:
+                notes.append(f"{n_witness} witness")
+            note_str = f" ({', '.join(notes)})" if notes else ""
             total_time = f"{total_dt:.0f}s" if total_dt else "—"
-            fh.write(f"| **Total** | **{passed}/{len(results)} pass{cached_note}** "
+            fh.write(f"| **Total** | **{passed}/{len(results)} pass{note_str}** "
                      f"| **{total_time}** | **{total_usage}** |\n\n")
             for r in results:
-                icon = ICON["cached"] if r.cached else ICON.get(r.verdict, "?")
+                if r.cached:
+                    icon = ICON["cached"]
+                elif r.verified_by == "witness" and r.verdict == "pass":
+                    icon = ICON["witness"]
+                else:
+                    icon = ICON.get(r.verdict, "?")
                 fh.write(f"### {icon} `{r.lens}` — {r.verdict}\n\n{r.summary}\n\n")
                 for f in r.findings:
                     loc = f"`{f.get('file')}:{f.get('line')}`" if f.get("file") else ""
@@ -545,8 +654,46 @@ def _passes_from_report(path: str) -> dict[str, str]:
         if not isinstance(checked_at, int) or isinstance(checked_at, bool):
             checked_at = now
         model = r.get("model") if isinstance(r.get("model"), str) and r.get("model") else None
-        rec = _pass_record(lens, fp, agent, model, commit, checked_at)
+        verified_by = r.get("verified_by") if isinstance(r.get("verified_by"), str) else ""
+        judge_model = r.get("judge_model") if isinstance(r.get("judge_model"), str) and r.get("judge_model") else None
+        origin = "ci" if os.environ.get("GITHUB_ACTIONS") == "true" else "local"
+        rec = _pass_record(
+            lens, fp, agent, model, commit, checked_at,
+            origin=origin, verified_by=verified_by, judge_model=judge_model,
+        )
         files[pp] = json.dumps(rec, indent=1, sort_keys=True) + "\n"
+    return files
+
+
+def _witnesses_from_report(path: str) -> dict[str, str]:
+    files = {}
+    now = int(time.time())
+    for r in json.loads(Path(path).read_text()):
+        if r.get("verdict") != "pass" or r.get("cached"):
+            continue
+        lens = r.get("lens") or ""
+        fp = r.get("fingerprint") or ""
+        agent = r.get("agent") or ""
+        evidence = sanitize_evidence(r.get("evidence"))
+        if not (lens.endswith(LENS_SUFFIX) and isinstance(fp, str) and _SHA256_RE.match(fp)
+                and isinstance(agent, str) and agent and evidence):
+            continue
+        name = PurePosixPath(lens).name[: -len(LENS_SUFFIX)]
+        parent = str(PurePosixPath(lens).parent)
+        wp = ("" if parent == "." else parent + "/") + f"{META_DIR}/{name}{WITNESS_SUFFIX}"
+        if not name or not lcache.valid_witness_path(wp):
+            print(f"skipping suspicious witness entry {wp!r} for {lens!r}", file=sys.stderr)
+            continue
+        commit = r.get("commit") or banner_commit(r.get("cache")) or ""
+        if not isinstance(commit, str) or not lcache.COMMIT_RE.match(commit):
+            commit = ""
+        checked_at = r.get("checked_at")
+        if not isinstance(checked_at, int) or isinstance(checked_at, bool):
+            checked_at = now
+        model = r.get("model") if isinstance(r.get("model"), str) and r.get("model") else None
+        summary = r.get("summary") if isinstance(r.get("summary"), str) else ""
+        rec = _witness_record(lens, fp, agent, model, commit, checked_at, summary, evidence)
+        files[wp] = json.dumps(rec, indent=1, sort_keys=True) + "\n"
     return files
 
 
@@ -565,7 +712,7 @@ def cmd_cache(ctx: Ctx, args) -> int:
                 if hit:
                     st = lcache.staleness(root, hit[0], l)
                     print(f"# {lcache.describe_staleness(st)}")
-                    print(hit[0])
+                    print(strip_banner(hit[0]))
         elif c == "pull":
             lcache.fetch(root, remote)
             print("fetched lens caches")
@@ -578,7 +725,11 @@ def cmd_cache(ctx: Ctx, args) -> int:
             if not branch:
                 sys.exit("lensmd: no branch (detached HEAD?); pass --branch")
             if args.from_report:
-                files = {**_caches_from_report(args.from_report), **_passes_from_report(args.from_report)}
+                files = {
+                    **_caches_from_report(args.from_report),
+                    **_passes_from_report(args.from_report),
+                    **_witnesses_from_report(args.from_report),
+                }
                 result = lcache.push_files(root, remote, branch, files) if files else "nothing to push"
             else:
                 result = lcache.push_local(root, remote, branch)
@@ -589,7 +740,11 @@ def cmd_cache(ctx: Ctx, args) -> int:
             protected = {ctx.base, "main", "master"}
             print(f"{args.branch}: {lcache.drop(root, remote, args.branch, protected, args.force)}")
         elif c == "gc":
-            live = {l.cache_path for l in ctx.lenses} | {l.pass_path for l in ctx.lenses}
+            live = (
+                {l.cache_path for l in ctx.lenses}
+                | {l.pass_path for l in ctx.lenses}
+                | {l.witness_path for l in ctx.lenses}
+            )
             for line in lcache.gc(root, remote, ctx.base, live, args.dry_run) or ["nothing to do"]:
                 print(line)
     except lcache.CacheError as e:
@@ -670,9 +825,13 @@ def main(argv: list[str] | None = None) -> int:
         if name == "check":
             p.add_argument("--agent", help="claude | codex | agy | cmd:<command> (default: $LENS_AGENT or auto)")
             p.add_argument("--model", help="model override (default: $LENS_MODEL)")
+            p.add_argument("--verify-witness", action="store_true",
+                           help="verify pushed witnesses with a single tool-free judge call (escalates on doubt)")
+            p.add_argument("--judge-model",
+                           help="model override for --verify-witness judge (default: $LENS_JUDGE_MODEL or --model)")
             p.add_argument("-j", "--jobs", type=int, default=4)
             p.add_argument("--timeout", type=int, default=900, help="seconds per lens")
-            p.add_argument("--force", action="store_true", help="ignore cached passes (local and remote)")
+            p.add_argument("--force", action="store_true", help="ignore cached passes and witnesses")
             p.add_argument("--no-write-cache", dest="write_cache", action="store_false",
                            help="don't record the agent's refreshed cache in the local cache ref")
             p.add_argument("--offline", action="store_true", help="don't fetch remote lens caches")
