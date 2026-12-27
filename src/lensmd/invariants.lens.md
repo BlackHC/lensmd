@@ -53,11 +53,22 @@ lensmd is the thing that enforces lenses, so it gets one too.
   has no CLI flag to suppress workspace hooks in already-trusted repos). The
   generic `cmd:` backend is the caller's responsibility and is documented as
   unsandboxed.
+- In witness-verification mode (`--verify-witness`), the harness first checks
+  that the witness matches the lens's content fingerprint and re-reads every
+  cited line range strictly from the lens's fingerprinted in-scope file list
+  (rejecting out-of-scope paths, the lens file itself, gitignored files,
+  `.git/*`, `..`, and symlink escapes) before calling the judge without tools
+  (`--tools ""` for Claude; `read_file(*)` also denied and
+  `--disable-slash-commands` for `agy`). Backends without a tool-free mode
+  (`codex`, `cmd:`), unparseable judge output, invalid witnesses, or an
+  `escalate` verdict fail closed by escalating to a full agentic check.
 - `lensmd check` writes into the working tree only the files named by
   `--report`/`--summary`. Its pass cache lives in the git directory and, per
   branch, in the hidden cache refs (never in any branch's tree); cached passes
-  only match when the content fingerprint, agent, and model all match, and
-  `--force` bypasses both local and remote pass caches. `lensmd new` and
+  only match when the content fingerprint, agent, and model all match (and
+  under `--verify-witness`, only CI-origin passes skip the judge, and those
+  that were themselves witness-judged must also match the judge model), and
+  `--force` bypasses cached passes and witnesses. `lensmd new` and
   `lensmd copilot` are the only other commands that write working-tree files.
   `lensmd copilot` only removes files it generated itself (recognised by its
   marker comment).
@@ -70,8 +81,8 @@ lensmd is the thing that enforces lenses, so it gets one too.
   writes under `refs/lensmd/local/`.
 - Reads fall back per file: the branch's cache, then the base branch's. Within
   a branch, local writes are preferred over fetched ones unless the fetched copy
-  is provably newer (computed at a descendant commit, per its banner or pass
-  record). `cache push` never replaces a provably newer server copy;
+  is provably newer (computed at a descendant commit, per its banner or JSON
+  `commit` field). `cache push` never replaces a provably newer server copy;
   `cache merge` always lets the merged PR branch win.
 - Caches are keyed by the remote branch name (the upstream of the local
   branch), except that a branch tracking the base branch under a different
@@ -90,11 +101,13 @@ lensmd is the thing that enforces lenses, so it gets one too.
 - Remote updates are compare-and-swap (`--force-with-lease`) with retries, and
   overlay files rather than replacing the snapshot, so concurrent writers never
   lose each other's files.
-- Only paths matching `<folder>/.lenses/<name>.cache.md` or
-  `<folder>/.lenses/<name>.pass.json` (no `..`) are ever stored. Publishing
-  from a report also requires each cache or pass path to match the lens it
-  claims to belong to, and pass records require a `pass` verdict and a valid
-  SHA-256 fingerprint.
+- Only paths matching `<folder>/.lenses/<name>.cache.md`,
+  `<folder>/.lenses/<name>.pass.json`, or
+  `<folder>/.lenses/<name>.witness.json` (no `..`) are ever stored. Publishing
+  from a report also requires each cache, pass, or witness path to match the
+  lens it claims to belong to; pass and witness records require a `pass`
+  verdict and a valid SHA-256 fingerprint (and witnesses require valid
+  non-empty evidence).
 - `cache drop` refuses protected branches (the base, `main`, `master`) and
   keeps the cache of a branch that still exists unless forced.
 - Caches are written with a generated banner recording the commit they were

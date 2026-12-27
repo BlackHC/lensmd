@@ -70,7 +70,7 @@ uv run lensmd prompt <lens>            # print the exact prompt, for any other a
 ## Cost control, caching, and usage reporting
 
 Multi-turn agent audits over large PRs can burn substantial tokens if every
-push re-checks every touched lens on a flagship model. `lensmd` includes three
+push re-checks every touched lens on a flagship model. `lensmd` includes four
 built-in levers to keep CI fast and predictable:
 
 - **Skip unchanged passing lenses across CI pushes:** the `cache` job publishes
@@ -80,6 +80,33 @@ built-in levers to keep CI fast and predictable:
   lens whose `(lens text + in-scope files)` SHA-256 fingerprint, agent, and
   model match a previous pass. Fixing one failing lens in a 10-lens PR then
   re-checks only that 1 lens. Pass `--force` to ignore cached passes.
+- **Proof-carrying verification (local agentic prover → tool-free CI judge):**
+  run the expensive multi-turn audit locally (e.g., on a subscription) and push
+  its witness (`.lenses/<name>.witness.json`):
+
+  ```bash
+  uv run lensmd check                    # explores code locally, writes witness
+  uv run lensmd cache push               # publishes cache + witness to refs/lensmd/cache/<branch>
+  ```
+
+  In CI, pass `--verify-witness` (and optionally `--judge-model` /
+  `LENS_JUDGE_MODEL` to use a fast, cheap model for judging while keeping
+  `--model` for full fallback audits):
+
+  ```bash
+  uv run lensmd check --agent agy --verify-witness --judge-model gemini-3.8-flash \
+    --base "$BASE" --head "$HEAD" --report lens-report.json
+  ```
+
+  CI checks the SHA-256 content fingerprint programmatically, re-reads every
+  cited `file:start-end` range directly from the PR checkout (never trusting
+  quoted code inside the witness), and sends `{lens, real diff, repo-verified
+  excerpts, untrusted reasoning}` to a single-shot **tool-free** judge
+  (`--tools ""` on Claude; `read_file(*)` denied + `--effort low` on `agy`).
+  If the witness is missing, stale, or incomplete, the judge returns `escalate`
+  and CI automatically falls back to a full agentic check. Once CI passes a
+  witness, its CI-origin pass receipt lets subsequent pushes skip with zero
+  tokens.
 - **Pin a cost-effective model with `--model` or `LENS_MODEL`:** omitting
   `--model` uses the CLI's default model (for example, `agy` defaults to a
   flagship model, which adds up quickly on wide lenses). Set `LENS_MODEL` in
@@ -94,11 +121,11 @@ built-in levers to keep CI fast and predictable:
   automatically invalidates prior pass receipts so lenses are re-checked with
   the new model.
 - **Inspect duration and token usage on every run:** `lensmd check` records
-  `duration_s` and normalized `usage` (turns, input/cached/output/thinking
-  tokens, and cost when reported by `agy` or `claude`) in `lens-report.json`,
-  prints them per lens and in total, and writes a summary table to
-  `$GITHUB_STEP_SUMMARY`. Use that table to spot wide or slow lenses and split
-  them into narrower, folder-local scopes.
+  `duration_s` and normalized `usage` (turns, input/cached/cache-write/output/
+  thinking tokens, and cost when reported by `agy` or `claude`) in
+  `lens-report.json`, prints them per lens and in total, and writes a summary
+  table to `$GITHUB_STEP_SUMMARY`. Use that table to spot wide or slow lenses
+  and split them into narrower, folder-local scopes.
 - **Optional: gate draft PRs:** if developers push frequently to work-in-progress
   PRs, add `&& !github.event.pull_request.draft` to the `check` job's `if:`
   condition while keeping the free `lint` job running on every push.

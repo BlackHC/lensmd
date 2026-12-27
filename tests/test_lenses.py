@@ -898,7 +898,10 @@ def test_usage_extraction_formatting_and_to_result_cache_path(tmp_path, monkeypa
         "turns": 6,
         "cost_usd": 0.0421,
     }
-    assert lcheck.format_usage(cu) == "6 turns, 1.2k in (25.0k cached), 450 out, $0.04"
+    assert lcheck.format_usage(cu) == "6 turns, 1.2k in (25.0k cached, 5.0k cache-write), 450 out, $0.04"
+    assert lcheck.format_usage({"input_tokens": 2, "cache_creation_tokens": 4345, "output_tokens": 100}) == (
+        "2 in (4.3k cache-write), 100 out"
+    )
 
     # agy usage extraction works even when agy aborts on denied_actions (AgentError)
     monkeypatch.setattr(lcheck.shutil, "which", lambda n: "/usr/bin/agy" if n == "agy" else None)
@@ -939,7 +942,278 @@ def test_usage_extraction_formatting_and_to_result_cache_path(tmp_path, monkeypa
     assert tot["turns"] == 29
     assert tot["input_tokens"] == 72749
     assert tot["cached_input_tokens"] == 58743
+    assert tot["cache_creation_tokens"] == 5000
     assert tot["output_tokens"] == 2074
     assert tot["cost_usd"] == 0.0421
+
+
+# --------------------------------------------------------------------------- #
+# Proof-carrying witness verification
+# --------------------------------------------------------------------------- #
+
+
+def test_hydrate_witness_rehydrates_real_files_and_rejects_escapes(repo):
+    (repo / "pkg/api.py").write_text("x = 1\ny = 2\nz = 3\n")
+    (repo / ".gitignore").write_text("pkg/secret.py\n")
+    (repo / "pkg/secret.py").write_text("TOKEN = 'shh'\n")
+    lens = parse_lens("pkg/api.lens.md", (repo / "pkg/api.lens.md").read_text())
+    files = git.list_files(repo)
+
+    def make_w(cites, target=lens):
+        return {
+            "lens": target.path,
+            "verdict": "pass",
+            "evidence": [{"claim": "x is positive", "citations": cites, "reasoning": "line 1 sets x=1"}],
+        }
+
+    # Valid citation re-reads real repo content, clamps end_line, and deduplicates ranges
+    res = lcheck.hydrate_witness(repo, lens, files, make_w([
+        {"file": "pkg/api.py", "start_line": 1, "end_line": 99},
+        {"file": "pkg/api.py", "start_line": 1, "end_line": 3},
+    ]))
+    assert res is not None
+    excerpts, ev = res
+    assert "### `pkg/api.py:1-3`" in excerpts
+    assert "L1: x = 1\nL2: y = 2\nL3: z = 3" in excerpts
+    assert excerpts.count("### `pkg/api.py:1-3`") == 1
+    assert ev[0]["citations"][0]["end_line"] == 3
+
+    # Out-of-scope file, lens file itself, gitignored file, path traversal, out-of-bounds, bool rejected
+    for bad in [
+        [{"file": "other/o.py", "start_line": 1, "end_line": 1}],
+        [{"file": "pkg/api.lens.md", "start_line": 1, "end_line": 1}],
+        [{"file": "pkg/secret.py", "start_line": 1, "end_line": 1}],
+        [{"file": "../pkg/api.py", "start_line": 1, "end_line": 1}],
+        [{"file": "pkg/api.py", "start_line": 50, "end_line": 55}],
+        [{"file": "pkg/api.py", "start_line": 3, "end_line": 1}],
+        [{"file": "pkg/api.py", "start_line": True, "end_line": 2}],
+    ]:
+        assert lcheck.hydrate_witness(repo, lens, files, make_w(bad)) is None
+
+    # Root recursive lens still cannot hydrate .git/config (not in git.list_files())
+    root_lens = parse_lens("root.lens.md", "---\nscope: ['**']\n---\n# Root\n- claim\n")
+    assert lcheck.hydrate_witness(repo, root_lens, files, make_w(
+        [{"file": ".git/config", "start_line": 1, "end_line": 1}], target=root_lens,
+    )) is None
+
+    # Symlink escaping the lens folder is rejected even when listed in files
+    (repo / "pkg/escape.py").symlink_to(repo / "other/o.py")
+    assert lcheck.hydrate_witness(repo, lens, git.list_files(repo), make_w([
+        {"file": "pkg/escape.py", "start_line": 1, "end_line": 1},
+    ])) is None
+
+    # In-folder symlinks to a gitignored file or .git/config are also rejected
+    (repo / "pkg/link_secret.py").symlink_to(repo / "pkg/secret.py")
+    assert lcheck.hydrate_witness(repo, lens, git.list_files(repo), make_w([
+        {"file": "pkg/link_secret.py", "start_line": 1, "end_line": 1},
+    ])) is None
+    (repo / "link_gitcfg.py").symlink_to(repo / ".git/config")
+    assert lcheck.hydrate_witness(repo, root_lens, git.list_files(repo), make_w(
+        [{"file": "link_gitcfg.py", "start_line": 1, "end_line": 1}], target=root_lens,
+    )) is None
+
+    # Wrong lens / non-pass verdict / empty evidence rejected
+    assert lcheck.hydrate_witness(repo, lens, files, {"lens": "other.lens.md", "verdict": "pass", "evidence": ev}) is None
+    assert lcheck.hydrate_witness(repo, lens, files, {"lens": "pkg/api.lens.md", "verdict": "fail", "evidence": ev}) is None
+    assert lcheck.hydrate_witness(repo, lens, files, {"lens": "pkg/api.lens.md", "verdict": "pass", "evidence": []}) is None
+
+
+def test_tool_free_backends_and_witness_result_fail_closed(tmp_path, monkeypatch):
+    seen_cmds = []
+
+    def fake_claude_run(cmd, cwd, input, capture_output, text, timeout):
+        seen_cmds.append(cmd)
+        env = {"structured_output": {"verdict": "pass", "summary": "verified", "findings": []}}
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(env), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_claude_run)
+    obj, _ = lcheck.run_claude(tmp_path, "WP", "claude-haiku-4-5", 60,
+                               schema=lcheck.WITNESS_VERDICT_SCHEMA, no_tools=True)
+    assert obj == {"verdict": "pass", "summary": "verified", "findings": []}
+    cmd = seen_cmds[-1]
+    assert cmd[cmd.index("--tools") + 1] == ""
+    assert "--allowedTools" not in cmd
+    assert json.loads(cmd[cmd.index("--json-schema") + 1]) == lcheck.WITNESS_VERDICT_SCHEMA
+    assert cmd[cmd.index("--model") + 1] == "claude-haiku-4-5"
+
+    seen_agy = {}
+
+    def fake_agy_run(cmd, cwd, input, capture_output, text, timeout):
+        seen_agy["cmd"] = cmd
+        seen_agy["schema"] = json.loads(Path(cmd[cmd.index("--json-schema") + 1]).read_text())
+        seen_agy["settings"] = json.loads(Path(cmd[cmd.index("--settings") + 1]).read_text())
+        line = json.dumps({"event": "result", "result": {
+            "status": "SUCCESS",
+            "structured_output": {"verdict": "escalate", "summary": "missing file", "findings": []},
+        }}) + "\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=line, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_agy_run)
+    obj, _ = lcheck.run_agy(tmp_path, "WP", "gemini-3.8-flash", 60,
+                            schema=lcheck.WITNESS_VERDICT_SCHEMA, no_tools=True)
+    assert obj["verdict"] == "escalate"
+    assert "--disable-slash-commands" in seen_agy["cmd"]
+    assert seen_agy["cmd"][seen_agy["cmd"].index("--effort") + 1] == "low"
+    assert "read_file(*)" in seen_agy["settings"]["permissions"]["deny"]
+    assert seen_agy["schema"] == lcheck.WITNESS_VERDICT_SCHEMA
+
+    # Backends without a tool-free mode (codex, cmd:) fail closed to escalate without running
+    assert lcheck.verify_witness(tmp_path, LENS, "WP", "codex", None, 60).verdict == "escalate"
+    assert lcheck.verify_witness(tmp_path, LENS, "WP", "cmd:true", None, 60).verdict == "escalate"
+
+    # to_witness_result fails closed to escalate on garbage/bad verdicts and downgrades pass+error to fail
+    assert lcheck.to_witness_result(LENS, None, "bad").verdict == "escalate"
+    assert lcheck.to_witness_result(LENS, {"verdict": "maybe"}, "bad").verdict == "escalate"
+    r_down = lcheck.to_witness_result(
+        LENS, {"verdict": "pass", "summary": "s", "findings": [{"severity": "error"}]}, ""
+    )
+    assert r_down.verdict == "fail" and r_down.verified_by == "witness"
+
+
+def test_witness_verification_end_to_end_escalation_and_lifecycle(remote_pair, tmp_path, monkeypatch):
+    repo, other = remote_pair
+    base_sha = git.run(repo, "rev-parse", "HEAD").strip()
+
+    # PR branch edits pkg/api.py
+    sh(repo, "git", "checkout", "-qB", "feature", "main")
+    (repo / "pkg/api.py").write_text("x = 123\n")
+    sh(repo, "git", "commit", "-qam", "set x=123")
+    sh(repo, "git", "push", "-qf", "origin", "feature")
+    head_sha = git.run(repo, "rev-parse", "HEAD").strip()
+
+    # 1. Local developer runs `lensmd check --agent claude` (producing evidence + local .pass.json)
+    #    and publishes via `lensmd cache push`.
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("LENS_MODEL", raising=False)
+    monkeypatch.delenv("LENS_JUDGE_MODEL", raising=False)
+    evidence = [{
+        "claim": "x is positive",
+        "citations": [{"file": "pkg/api.py", "start_line": 1, "end_line": 1}],
+        "reasoning": "x is assigned 123 which is positive",
+    }]
+
+    def fake_local_verify(root, lens, prompt, agent, model, timeout):
+        return lcheck.Result(
+            lens.path, "pass", "local ok", cache="api map",
+            agent=agent, model=model, evidence=evidence, duration_s=12.0,
+        )
+
+    monkeypatch.setattr(cli, "verify", fake_local_verify)
+    assert cli.main(["-C", str(repo), "check", "--agent", "claude", "--summary", os.devnull]) == 0
+    assert cli.main(["-C", str(repo), "cache", "push", "--branch", "feature"]) == 0
+    rf = remote_files(repo, "feature")
+    assert "pkg/.lenses/api.pass.json" in rf
+    assert "pkg/.lenses/api.witness.json" in rf
+    assert json.loads(rf["pkg/.lenses/api.pass.json"])["origin"] == "local"
+
+    # 2. Fresh CI runner checks out PR head with `--agent claude --verify-witness --judge-model haiku`.
+    #    Even though agent matches (`claude`), local pass has origin="local" so CI runs the tool-free judge!
+    sh(other, "git", "fetch", "-q", "origin")
+    sh(other, "git", "checkout", "-q", "--detach", head_sha)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_HEAD_REF", "feature")
+    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+
+    full_calls: list[str] = []
+    judge_calls: list[tuple[str, str | None, str]] = []
+
+    def fake_full_verify(root, lens, prompt, agent, model, timeout):
+        full_calls.append(lens.path)
+        return lcheck.Result(
+            lens.path, "pass", "full ok", cache="api map", agent=agent, model=model,
+            evidence=evidence, duration_s=30.0, usage={"turns": 8, "input_tokens": 5000, "output_tokens": 800},
+        )
+
+    judge_verdict = {"verdict": "pass", "summary": "witness valid", "findings": []}
+
+    def fake_judge_verify(root, lens, prompt, agent, model, timeout):
+        judge_calls.append((agent, model, prompt))
+        return lcheck.Result(
+            lens.path, judge_verdict["verdict"], judge_verdict["summary"],
+            list(judge_verdict["findings"]),
+            agent=agent, model=model, verified_by="witness", duration_s=1.5,
+            usage={"turns": 1, "input_tokens": 900, "output_tokens": 80, "cost_usd": 0.01},
+        )
+
+    monkeypatch.setattr(cli, "verify", fake_full_verify)
+    monkeypatch.setattr(cli, "verify_witness", fake_judge_verify)
+
+    report1 = tmp_path / "ci-report1.json"
+    summary1 = tmp_path / "ci-summary1.md"
+    rc1 = cli.main([
+        "-C", str(other), "check", "--agent", "claude", "--verify-witness",
+        "--judge-model", "haiku", "--no-write-cache",
+        "--base", base_sha, "--head", head_sha,
+        "--report", str(report1), "--summary", str(summary1),
+    ])
+    assert rc1 == 0
+    assert full_calls == []  # Full agentic check was NOT needed!
+    assert len(judge_calls) == 1
+    assert judge_calls[0][1] == "haiku"
+    # Judge received repo-rehydrated line from real checkout + real diff
+    assert "L1: x = 123" in judge_calls[0][2]
+    assert '<excerpts source="repo-verified">' in judge_calls[0][2]
+    assert "⚡ witness pass" in summary1.read_text()
+
+    # CI cache job publishes report1 -> writes origin="ci" .pass.json
+    assert cli.main(["-C", str(other), "cache", "push", "--branch", "feature",
+                     "--from-report", str(report1)]) == 0
+    ci_pass = json.loads(remote_files(other, "feature")["pkg/.lenses/api.pass.json"])
+    assert ci_pass["origin"] == "ci" and ci_pass["verified_by"] == "witness" and ci_pass["judge_model"] == "haiku"
+
+    # 3. Second CI run on same commit (wipe local pass cache to simulate fresh runner):
+    #    hits CI's origin="ci" .pass.json -> 0 judge calls AND 0 full calls!
+    (git.git_dir(other) / "lensmd-pass-cache.json").unlink(missing_ok=True)
+    judge_calls.clear()
+    full_calls.clear()
+    assert cli.main([
+        "-C", str(other), "check", "--agent", "claude", "--verify-witness",
+        "--judge-model", "haiku", "--no-write-cache",
+        "--base", base_sha, "--head", head_sha, "--summary", os.devnull,
+    ]) == 0
+    assert judge_calls == [] and full_calls == []
+
+    # 4. Escalation: change --judge-model so CI pass cache misses, judge returns `escalate` ->
+    #    automatically falls back to full check and sums usage!
+    (git.git_dir(other) / "lensmd-pass-cache.json").unlink(missing_ok=True)
+    judge_verdict.update({"verdict": "escalate", "summary": "need full audit", "findings": []})
+    report_esc = tmp_path / "ci-esc.json"
+    assert cli.main([
+        "-C", str(other), "check", "--agent", "claude", "--verify-witness",
+        "--judge-model", "sonnet", "--no-write-cache",
+        "--base", base_sha, "--head", head_sha,
+        "--report", str(report_esc), "--summary", os.devnull,
+    ]) == 0
+    assert len(judge_calls) == 1 and full_calls == ["pkg/api.lens.md"]
+    esc_row = json.loads(report_esc.read_text())[0]
+    assert esc_row["usage"]["input_tokens"] == 5900  # 900 (judge) + 5000 (full)
+    assert esc_row["duration_s"] == 31.5
+
+    # 5. Fail: judge returns `fail` -> fails immediately without full check!
+    (git.git_dir(other) / "lensmd-pass-cache.json").unlink(missing_ok=True)
+    judge_calls.clear()
+    full_calls.clear()
+    judge_verdict.update({
+        "verdict": "fail", "summary": "violated",
+        "findings": [{"severity": "error", "kind": "drift", "claim": "x", "file": "pkg/api.py",
+                      "line": 1, "explanation": "bad", "suggestion": "fix"}],
+    })
+    assert cli.main([
+        "-C", str(other), "check", "--agent", "claude", "--verify-witness",
+        "--judge-model", "sonnet", "--no-write-cache",
+        "--base", base_sha, "--head", head_sha, "--summary", os.devnull,
+    ]) == 1
+    assert len(judge_calls) == 1 and full_calls == []
+
+    # 6. Lifecycle & validation: merge copies .witness.json, gc prunes orphaned .witness.json,
+    #    bad witness paths refused.
+    assert lcache.merge(other, "origin", "feature", "main") == "updated"
+    assert "pkg/.lenses/api.witness.json" in remote_files(other, "main")
+    actions = lcache.gc(other, "origin", "main", {A, "pkg/.lenses/api.pass.json"})
+    assert "prune main: pkg/.lenses/api.witness.json (lens no longer exists)" in actions
+    assert "pkg/.lenses/api.witness.json" not in remote_files(other, "main")
+    with pytest.raises(lcache.CacheError):
+        lcache.make_snapshot(repo, {"../bad.witness.json": "{}"}, "m")
+
 
 
