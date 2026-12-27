@@ -1,0 +1,552 @@
+{
+ "agent": "claude",
+ "checked_at": 1798403571,
+ "commit": "48d84d2d5b75",
+ "evidence": [
+  {
+   "citations": [
+    {
+     "end_line": 26,
+     "file": "src/lensmd/cache.py",
+     "start_line": 14
+    },
+    {
+     "end_line": 20,
+     "file": "src/lensmd/check.py",
+     "start_line": 3
+    },
+    {
+     "end_line": 22,
+     "file": "src/lensmd/cli.py",
+     "start_line": 3
+    },
+    {
+     "end_line": 14,
+     "file": "src/lensmd/core.py",
+     "start_line": 9
+    },
+    {
+     "end_line": 7,
+     "file": "src/lensmd/git.py",
+     "start_line": 3
+    },
+    {
+     "end_line": 3,
+     "file": "src/lensmd/__main__.py",
+     "start_line": 1
+    }
+   ],
+   "claim": "The package uses only the Python standard library.",
+   "reasoning": "All imports are stdlib or package-relative; a grep over all *.py files found no others (__init__.py has no imports)."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 121,
+     "file": "src/lensmd/core.py",
+     "start_line": 108
+    },
+    {
+     "end_line": 202,
+     "file": "src/lensmd/core.py",
+     "start_line": 185
+    },
+    {
+     "end_line": 237,
+     "file": "src/lensmd/core.py",
+     "start_line": 234
+    },
+    {
+     "end_line": 272,
+     "file": "src/lensmd/core.py",
+     "start_line": 264
+    },
+    {
+     "end_line": 234,
+     "file": "src/lensmd/cli.py",
+     "start_line": 232
+    }
+   ],
+   "claim": "A lens's scope can never reach outside its folder; bad patterns are rejected at parse, covers() is folder-confined, and lint reports symlink escapes.",
+   "reasoning": "validate_pattern rejects '..', absolute paths, drive letters, backslashes and empty segments, and parse_lens raises on any error. covers() returns False outside the folder prefix, and cmd_lint reports symlink_escapes as errors."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 23,
+     "file": "src/lensmd/core.py",
+     "start_line": 23
+    },
+    {
+     "end_line": 146,
+     "file": "src/lensmd/core.py",
+     "start_line": 130
+    },
+    {
+     "end_line": 227,
+     "file": "src/lensmd/core.py",
+     "start_line": 227
+    }
+   ],
+   "claim": "Default scope is the files directly in the lens's folder, not subfolders.",
+   "reasoning": "The default is '*', which translates to [^/]* and so never crosses '/'."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 196,
+     "file": "src/lensmd/core.py",
+     "start_line": 194
+    },
+    {
+     "end_line": 212,
+     "file": "src/lensmd/core.py",
+     "start_line": 209
+    }
+   ],
+   "claim": "Lens files and anything under .lenses/ are never in scope.",
+   "reasoning": "covers() returns False for any path is_lens_metadata recognises by suffix or .lenses path component."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 17,
+     "file": "src/lensmd/core.py",
+     "start_line": 16
+    },
+    {
+     "end_line": 20,
+     "file": "src/lensmd/check.py",
+     "start_line": 20
+    },
+    {
+     "end_line": 22,
+     "file": "src/lensmd/cli.py",
+     "start_line": 21
+    }
+   ],
+   "claim": "The .lens.md suffix is defined once (LENS_SUFFIX).",
+   "reasoning": "Other modules import LENS_SUFFIX; a grep found the literal elsewhere only in a core.py docstring and comment."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 58,
+     "file": "src/lensmd/check.py",
+     "start_line": 46
+    },
+    {
+     "end_line": 68,
+     "file": "src/lensmd/git.py",
+     "start_line": 46
+    },
+    {
+     "end_line": 91,
+     "file": "src/lensmd/git.py",
+     "start_line": 81
+    }
+   ],
+   "claim": "A lens is selected when it or any in-scope path changed; renames count both paths and deletions count.",
+   "reasoning": "affected_lenses checks every path of each Change against the lens path and covers(). Change.paths includes old and new paths, and deletions are parsed like other statuses."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 734,
+     "file": "src/lensmd/check.py",
+     "start_line": 681
+    },
+    {
+     "end_line": 436,
+     "file": "src/lensmd/cli.py",
+     "start_line": 436
+    },
+    {
+     "end_line": 452,
+     "file": "src/lensmd/cli.py",
+     "start_line": 452
+    }
+   ],
+   "claim": "Unparseable or unknown-verdict answers are errors (or escalate for a judge), a pass with error findings becomes fail, and check exits non-zero unless all pass.",
+   "reasoning": "to_result returns error and to_witness_result returns escalate for None, invalid verdicts or malformed findings. Both downgrade pass to fail on an error-severity finding, and cmd_check returns 1 if any verdict is not pass."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 760,
+     "file": "src/lensmd/check.py",
+     "start_line": 737
+    }
+   ],
+   "claim": "The Claude backend has only Read, Grep and Glob and does not load project settings or MCP servers.",
+   "reasoning": "--tools is READ_ONLY_TOOLS (or empty), --setting-sources is user only, and --strict-mcp-config is passed without any MCP config."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 787,
+     "file": "src/lensmd/check.py",
+     "start_line": 786
+    },
+    {
+     "end_line": 981,
+     "file": "src/lensmd/check.py",
+     "start_line": 978
+    }
+   ],
+   "claim": "Codex runs in the read-only sandbox; cmd: is documented as unsandboxed.",
+   "reasoning": "The codex command passes --sandbox read-only, and the run_command docstring says UNSANDBOXED and leaves sandboxing to the caller."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 882,
+     "file": "src/lensmd/check.py",
+     "start_line": 811
+    },
+    {
+     "end_line": 945,
+     "file": "src/lensmd/check.py",
+     "start_line": 937
+    }
+   ],
+   "claim": "The agy backend passes session settings denying writes, commands, MCP, URLs and .git reads, and disables non-workspace access.",
+   "reasoning": "AGY_BASE_DENY holds every listed rule, _agy_settings adds resolved absolute git paths, allow_non_workspace_access is False, and to_json serializes these into the --settings file."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 141,
+     "file": "src/lensmd/cli.py",
+     "start_line": 133
+    },
+    {
+     "end_line": 480,
+     "file": "src/lensmd/check.py",
+     "start_line": 415
+    },
+    {
+     "end_line": 256,
+     "file": "src/lensmd/cache.py",
+     "start_line": 250
+    },
+    {
+     "end_line": 43,
+     "file": "src/lensmd/git.py",
+     "start_line": 37
+    }
+   ],
+   "claim": "Witness mode checks the fingerprint and re-reads cited ranges only from the fingerprinted in-scope list.",
+   "reasoning": "Records with another fingerprint are skipped. hydrate_witness rejects files not in lens.scope_files and symlinks resolving outside scope, sanitize_evidence rejects '..' and absolute paths, and the file list excludes ignored files."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 751,
+     "file": "src/lensmd/check.py",
+     "start_line": 750
+    },
+    {
+     "end_line": 876,
+     "file": "src/lensmd/check.py",
+     "start_line": 875
+    },
+    {
+     "end_line": 947,
+     "file": "src/lensmd/check.py",
+     "start_line": 946
+    },
+    {
+     "end_line": 1193,
+     "file": "src/lensmd/check.py",
+     "start_line": 1163
+    },
+    {
+     "end_line": 374,
+     "file": "src/lensmd/cli.py",
+     "start_line": 349
+    }
+   ],
+   "claim": "The judge is called without tools; unsupported backends, bad output, invalid witnesses or escalate lead to a full check.",
+   "reasoning": "no_tools gives claude --tools \"\" and gives agy a read_file(*) deny plus --disable-slash-commands. verify_witness escalates for other agents and all failures, and work() falls through to verify() unless the judge returned pass or fail."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 144,
+     "file": "src/lensmd/cli.py",
+     "start_line": 143
+    },
+    {
+     "end_line": 164,
+     "file": "src/lensmd/cli.py",
+     "start_line": 162
+    },
+    {
+     "end_line": 434,
+     "file": "src/lensmd/cli.py",
+     "start_line": 428
+    },
+    {
+     "end_line": 484,
+     "file": "src/lensmd/cli.py",
+     "start_line": 479
+    },
+    {
+     "end_line": 565,
+     "file": "src/lensmd/cache.py",
+     "start_line": 558
+    }
+   ],
+   "claim": "check writes into the working tree only --report/--summary files; its pass cache lives in the git directory and hidden refs.",
+   "reasoning": "The pass cache is written under git_dir, snapshots go through update-ref to the local cache ref, and only _write_reports opens user-named files."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 370,
+     "file": "src/lensmd/cache.py",
+     "start_line": 351
+    },
+    {
+     "end_line": 131,
+     "file": "src/lensmd/cli.py",
+     "start_line": 117
+    },
+    {
+     "end_line": 324,
+     "file": "src/lensmd/cli.py",
+     "start_line": 321
+    },
+    {
+     "end_line": 349,
+     "file": "src/lensmd/cli.py",
+     "start_line": 349
+    }
+   ],
+   "claim": "Cached passes match only on fingerprint, agent, model and effort; under --verify-witness only CI-origin passes count and witness-judged ones must match judge model and effort; --force bypasses both.",
+   "reasoning": "PassRecord.matches compares each key, with the CI and judge checks under require_ci, which is set from verify_w. args.force skips both find_pass_hit and the witness path."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 619,
+     "file": "src/lensmd/cli.py",
+     "start_line": 592
+    },
+    {
+     "end_line": 814,
+     "file": "src/lensmd/cli.py",
+     "start_line": 804
+    }
+   ],
+   "claim": "lensmd new and copilot are the only other working-tree writers, and copilot removes only files it generated.",
+   "reasoning": "copilot unlinks only orphans drawn from files containing COPILOT_MARK, and new writes the scaffold. No other command writes working-tree files."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 40,
+     "file": "src/lensmd/cache.py",
+     "start_line": 28
+    },
+    {
+     "end_line": 133,
+     "file": "src/lensmd/cache.py",
+     "start_line": 116
+    }
+   ],
+   "claim": "Caches are sparse, parentless snapshot commits at refs/lensmd/cache/<branch>, with fetched and local namespaces, stored under files/.",
+   "reasoning": "The namespaces match the claim; make_snapshot uses commit-tree without a parent and prefixes every path with STORE_PREFIX."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 183,
+     "file": "src/lensmd/cache.py",
+     "start_line": 148
+    },
+    {
+     "end_line": 535,
+     "file": "src/lensmd/cache.py",
+     "start_line": 502
+    },
+    {
+     "end_line": 702,
+     "file": "src/lensmd/cache.py",
+     "start_line": 698
+    },
+    {
+     "end_line": 726,
+     "file": "src/lensmd/cache.py",
+     "start_line": 716
+    }
+   ],
+   "claim": "Reads fall back from branch to base, preferring local unless fetched is provably newer; push never replaces a newer server copy; merge lets the PR win.",
+   "reasoning": "lookup and _lookup_json iterate branch then base and swap only when strictly_older proves ancestry from the banner or JSON commit. push_files filters out strictly older files, and merge overlays the PR's files unconditionally."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 88,
+     "file": "src/lensmd/cache.py",
+     "start_line": 68
+    }
+   ],
+   "claim": "Caches are keyed by upstream branch name, except a differently named branch tracking the base uses its local name.",
+   "reasoning": "current_branch returns the local name when the upstream equals the base and differs from local; otherwise it returns the upstream or local name."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 600,
+     "file": "src/lensmd/cache.py",
+     "start_line": 573
+    },
+    {
+     "end_line": 644,
+     "file": "src/lensmd/cache.py",
+     "start_line": 636
+    },
+    {
+     "end_line": 100,
+     "file": "src/lensmd/cli.py",
+     "start_line": 92
+    }
+   ],
+   "claim": "Fetching never modifies local refs, never prompts, is time-limited, and a failed fetch during check is only a warning.",
+   "reasoning": "Refspecs write only to ORIGIN_NS, the environment disables prompts, timeouts are set, and fetch_caches catches every exception and prints a note."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 494,
+     "file": "src/lensmd/cache.py",
+     "start_line": 441
+    },
+    {
+     "end_line": 354,
+     "file": "src/lensmd/check.py",
+     "start_line": 348
+    },
+    {
+     "end_line": 745,
+     "file": "src/lensmd/cli.py",
+     "start_line": 742
+    }
+   ],
+   "claim": "A shown cache comes with its freshness and the changed lens and in-scope files.",
+   "reasoning": "staleness computes current/behind/diverged/unknown and changed files; describe_staleness is printed both in the prompt and in cache show."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 702,
+     "file": "src/lensmd/cache.py",
+     "start_line": 647
+    }
+   ],
+   "claim": "Remote updates are compare-and-swap with retries and overlay files.",
+   "reasoning": "update_remote pushes with --force-with-lease on the sha it read, retries on stale info, and push_files merges over the current server files."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 34,
+     "file": "src/lensmd/cache.py",
+     "start_line": 32
+    },
+    {
+     "end_line": 60,
+     "file": "src/lensmd/cache.py",
+     "start_line": 47
+    },
+    {
+     "end_line": 122,
+     "file": "src/lensmd/cache.py",
+     "start_line": 118
+    },
+    {
+     "end_line": 25,
+     "file": "src/lensmd/cli.py",
+     "start_line": 25
+    },
+    {
+     "end_line": 635,
+     "file": "src/lensmd/cli.py",
+     "start_line": 629
+    },
+    {
+     "end_line": 656,
+     "file": "src/lensmd/cli.py",
+     "start_line": 643
+    },
+    {
+     "end_line": 706,
+     "file": "src/lensmd/cli.py",
+     "start_line": 692
+    }
+   ],
+   "claim": "Only valid .lenses cache/pass/witness paths are stored, and report publishing checks the lens match, pass verdict, SHA-256 fingerprint and evidence.",
+   "reasoning": "make_snapshot refuses other paths. Cache paths must equal the path expected for the lens, pass and witness paths are derived from the lens, and records without a pass verdict, valid fingerprint or (for witnesses) evidence are skipped."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 735,
+     "file": "src/lensmd/cache.py",
+     "start_line": 729
+    },
+    {
+     "end_line": 771,
+     "file": "src/lensmd/cli.py",
+     "start_line": 769
+    }
+   ],
+   "claim": "cache drop refuses protected branches and keeps the cache of a live branch unless forced.",
+   "reasoning": "drop raises for the base, main and master regardless of force, and returns 'kept' for existing branches without force."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 338,
+     "file": "src/lensmd/check.py",
+     "start_line": 325
+    },
+    {
+     "end_line": 354,
+     "file": "src/lensmd/check.py",
+     "start_line": 354
+    },
+    {
+     "end_line": 427,
+     "file": "src/lensmd/cli.py",
+     "start_line": 424
+    }
+   ],
+   "claim": "Caches carry a generated banner with their commit, stripped before being shown to an agent.",
+   "reasoning": "render_cache prepends the banner with the commit when a cache is stored, and build_prompt applies strip_banner."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 164,
+     "file": "src/lensmd/check.py",
+     "start_line": 152
+    },
+    {
+     "end_line": 319,
+     "file": "src/lensmd/check.py",
+     "start_line": 308
+    }
+   ],
+   "claim": "Finding kinds stay neutral: unchanged-claim disagreement is drift, only a changed lens yields code-violates-lens.",
+   "reasoning": "The shared guide and the change instructions define drift as unattributed and reserve code-violates-lens for claims this change added or edited."
+  }
+ ],
+ "fingerprint": "db6fbd115256cf7216fbe8e88279e148b45b6103db407293c0e75359158e341f",
+ "lens": "src/lensmd/invariants.lens.md",
+ "model": "claude-opus-5-6",
+ "summary": "The dataclass refactor (PassRecord, WitnessRecord, EvidenceItem, Finding, Usage, AgySettings, Staleness) keeps every behaviour the lens claims, and nothing the lens names was removed or renamed. I read cache.py, check.py, cli.py, core.py and git.py in full and grepped imports and suffix literals across the package. How the external claude, codex and agy CLIs interpret their flags cannot be checked statically.",
+ "verdict": "pass"
+}
