@@ -90,36 +90,40 @@ built-in levers to keep CI fast and predictable:
   ```
 
   In CI, pass `--verify-witness` (and optionally `--judge-model` /
-  `LENS_JUDGE_MODEL` to use a fast, cheap model for judging while keeping
-  `--model` for full fallback audits):
+  `LENS_JUDGE_MODEL` and `--judge-effort` / `LENS_JUDGE_EFFORT` to tune the
+  judge independently from `--model` / `--effort` used for full fallback
+  audits):
 
   ```bash
-  uv run lensmd check --agent agy --verify-witness --judge-model gemini-3.8-flash \
+  uv run lensmd check --agent claude --verify-witness \
+    --model claude-opus-5-6 --effort medium \
+    --judge-model claude-opus-5-6 --judge-effort medium \
     --base "$BASE" --head "$HEAD" --report lens-report.json
   ```
 
   CI checks the SHA-256 content fingerprint programmatically, re-reads every
   cited `file:start-end` range directly from the PR checkout (never trusting
   quoted code inside the witness), and sends `{lens, real diff, repo-verified
-  excerpts, untrusted reasoning}` to a single-shot **tool-free** judge
-  (`--tools ""` on Claude; `read_file(*)` denied + `--effort low` on `agy`).
-  If the witness is missing, stale, or incomplete, the judge returns `escalate`
-  and CI automatically falls back to a full agentic check. Once CI passes a
-  witness, its CI-origin pass receipt lets subsequent pushes skip with zero
-  tokens.
-- **Pin a cost-effective model with `--model` or `LENS_MODEL`:** omitting
+  excerpts, untrusted witness reasoning}` to a single-shot **tool-free** judge
+  (`--tools ""` on Claude; `read_file(*)` denied + `--disable-slash-commands`
+  on `agy`). If the witness is missing, stale, or incomplete, the judge returns
+  `escalate` and CI automatically falls back to a full agentic check. Once CI
+  passes a witness, its CI-origin pass receipt lets subsequent pushes skip with
+  zero tokens.
+- **Pin a cost-effective model and effort with `--model`/`LENS_MODEL` and `--effort`/`LENS_EFFORT`:** omitting
   `--model` uses the CLI's default model (for example, `agy` defaults to a
-  flagship model, which adds up quickly on wide lenses). Set `LENS_MODEL` in
-  your workflow (for example from a repository variable `vars.LENSMD_MODEL`):
+  flagship model, which adds up quickly on wide lenses). Set `LENS_MODEL` and
+  optional `LENS_EFFORT` (supported by `claude` and `agy`) in your workflow:
 
   ```yaml
   env:
     LENS_MODEL: ${{ vars.LENSMD_MODEL }}
+    LENS_EFFORT: medium
   ```
 
-  Empty `LENS_MODEL` falls back to the harness default. Switching models
-  automatically invalidates prior pass receipts so lenses are re-checked with
-  the new model.
+  Empty `LENS_MODEL` / `LENS_EFFORT` fall back to the harness defaults.
+  Switching model or effort automatically invalidates prior pass receipts so
+  lenses are re-checked with the new settings.
 - **Inspect duration and token usage on every run:** `lensmd check` records
   `duration_s` and normalized `usage` (turns, input/cached/cache-write/output/
   thinking tokens, and cost when reported by `agy` or `claude`) in

@@ -41,6 +41,10 @@ jobs:
     env:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      LENS_MODEL: claude-opus-5-6
+      LENS_EFFORT: medium
+      LENS_JUDGE_MODEL: claude-opus-5-6
+      LENS_JUDGE_EFFORT: medium
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,7 +81,7 @@ jobs:
       - run: npm install -g @anthropic-ai/claude-code
       - name: lens check
         run: |
-          uv run --project "$LENS_TOOL" lensmd check --agent claude \
+          uv run --project "$LENS_TOOL" lensmd check --agent claude --verify-witness \
             --base ${{ github.event.pull_request.base.sha }} \
             --head ${{ github.event.pull_request.head.sha }} \
             --report lens-report.json

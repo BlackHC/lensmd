@@ -20,5 +20,5 @@ in their folder. CI verifies them with an agent on every pull request. Read
 uv run pytest -q                 # unit tests
 uv run lensmd lint                 # validate lenses
 uv run lensmd copilot --check      # generated Copilot instructions are in sync
-uv run lensmd check                # agent-verify lenses affected by your changes
+uv run lensmd check --agent claude --model claude-opus-5-6 --effort medium  # preferred check model (over agy)
 ```
