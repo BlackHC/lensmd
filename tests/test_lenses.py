@@ -395,6 +395,54 @@ def test_staleness_tells_the_agent_what_changed(repo):
     assert 'freshness="behind"' in p and "`pkg/api.py`" in p
 
 
+def test_staleness_catches_deleted_renamed_and_untracked_files(repo):
+    # Create two in-scope files and commit a baseline where the cache was computed.
+    (repo / "pkg/gone.py").write_text("gone = 1\n")
+    (repo / "pkg/moved.py").write_text("moved = 1\n")
+    sh(repo, "git", "add", "pkg/gone.py", "pkg/moved.py")
+    sh(repo, "git", "commit", "-qm", "baseline")
+    c0 = git.run(repo, "rev-parse", "HEAD").strip()
+
+    # Commit a deletion and a rename *out of* the lens folder.
+    sh(repo, "git", "rm", "-q", "pkg/gone.py")
+    sh(repo, "git", "mv", "pkg/moved.py", "other/moved.py")
+    sh(repo, "git", "commit", "-qm", "delete and rename away")
+    # Also add an untracked in-scope file and an unrelated untracked file outside scope.
+    (repo / "pkg/brand_new.py").write_text("new = 1\n")
+    (repo / "other/outside.py").write_text("out = 1\n")
+
+    lens = parse_lens("pkg/api.lens.md", (repo / "pkg/api.lens.md").read_text())
+    st = lcache.staleness(repo, banner(c0, "x"), lens)
+    assert st["status"] == "behind" and st["behind"] == 1
+    assert st["changed"] == ["pkg/brand_new.py", "pkg/gone.py", "pkg/moved.py"]
+    p = build_prompt(repo, None, lens, git.list_files(repo), None, None, (banner(c0, "x"), "r"))
+    for path in ("pkg/brand_new.py", "pkg/gone.py", "pkg/moved.py"):
+        assert f"`{path}`" in p
+
+
+def test_fetch_forces_noninteractive_ssh_and_askpass(repo, monkeypatch):
+    seen = {}
+
+    def fake_git_run(root, *args, **kwargs):
+        seen["args"] = args
+        seen["env"] = kwargs.get("env") or {}
+        return ""
+
+    monkeypatch.setattr(lcache.git, "run", fake_git_run)
+    monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -i /tmp/key")
+    lcache.fetch(repo, timeout=15)
+    assert seen["args"][:3] == ("-c", "core.askPass=", "fetch")
+    assert seen["env"]["GIT_SSH_COMMAND"] == "ssh -i /tmp/key -o BatchMode=yes"
+    assert seen["env"]["GIT_TERMINAL_PROMPT"] == "0"
+    assert seen["env"]["GIT_ASKPASS"] == ""
+    assert seen["env"]["SSH_ASKPASS_REQUIRE"] == "never"
+
+    # Don't duplicate BatchMode when user already set it
+    monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -i /tmp/key")
+    lcache.fetch(repo, timeout=15)
+    assert seen["env"]["GIT_SSH_COMMAND"] == "ssh -o BatchMode=yes -i /tmp/key"
+
+
 def test_offline_remote_degrades_gracefully(repo, tmp_path, capsys):
     sh(repo, "git", "remote", "add", "origin", str(tmp_path / "does-not-exist.git"))
     with pytest.raises(lcache.CacheError):

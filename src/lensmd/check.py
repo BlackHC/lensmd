@@ -246,7 +246,7 @@ def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
 
     if cache:
         text, source = cache
-        st = staleness(root, text, [lens.path, *scoped])
+        st = staleness(root, text, lens)
         cache_block = (f"\n{describe_staleness(st)}\n\n"
                        f"<cache source=\"{source}\" computed-at-commit=\"{st['commit'] or 'unknown'}\" "
                        f"freshness=\"{st['status']}\">\n"

@@ -76,8 +76,9 @@ lensmd is the thing that enforces lenses, so it gets one too.
   writes under `refs/lensmd/local/`.
 - Reads fall back per file: the branch's cache, then the base branch's. Within
   a branch, local writes are preferred over fetched ones unless the fetched copy
-  is provably newer (computed at a descendant commit, per its banner). Pushes
-  never replace a provably newer server copy.
+  is provably newer (computed at a descendant commit, per its banner).
+  `cache push` never replaces a provably newer server copy; `cache merge` always
+  lets the merged PR branch win.
 - Caches are keyed by the remote branch name (the upstream of the local
   branch), except that a branch tracking the base branch under a different
   local name is keyed by its local name, so unmerged work is never written to
