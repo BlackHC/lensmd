@@ -13,6 +13,7 @@ is deleted. Replaced snapshots become unreachable and are garbage-collected.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -27,6 +28,8 @@ ORIGIN_NS = "refs/lensmd/origin/"
 LOCAL_NS = "refs/lensmd/local/"
 FETCH_REFSPEC = f"+{REMOTE_NS}*:{ORIGIN_NS}*"
 CACHE_PATH_RE = re.compile(r"^(?:[^/]+/)*\.lenses/[a-z0-9][a-z0-9._-]*\.cache\.md$")
+PASS_PATH_RE = re.compile(r"^(?:[^/]+/)*\.lenses/[a-z0-9][a-z0-9._-]*\.pass\.json$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 # Inside a snapshot every file lives under this prefix. GitHub refuses app tokens
 # (incl. the Actions GITHUB_TOKEN) that push trees containing .github/workflows/*
@@ -40,6 +43,14 @@ class CacheError(Exception):
 
 def valid_cache_path(path: str) -> bool:
     return bool(CACHE_PATH_RE.match(path)) and ".." not in path.split("/")
+
+
+def valid_pass_path(path: str) -> bool:
+    return bool(PASS_PATH_RE.match(path)) and ".." not in path.split("/")
+
+
+def valid_snapshot_path(path: str) -> bool:
+    return valid_cache_path(path) or valid_pass_path(path)
 
 
 # --------------------------------------------------------------------------- #
@@ -98,8 +109,8 @@ def read_file(root: Path, ref: str, path: str) -> str | None:
 def make_snapshot(root: Path, files: dict[str, str], message: str) -> str:
     """Write a parentless commit containing exactly ``files``; return its sha."""
     for p in files:
-        if not valid_cache_path(p):
-            raise CacheError(f"refusing to store {p!r}: not a .lenses/<name>.cache.md path")
+        if not valid_snapshot_path(p):
+            raise CacheError(f"refusing to store {p!r}: not a .lenses/<name>.cache.md or .pass.json path")
     with tempfile.TemporaryDirectory() as tmp:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp, "index"))}
         git.run(root, "read-tree", EMPTY_TREE, env=env)
@@ -125,11 +136,28 @@ def banner_commit(text: str | None) -> str | None:
     return m.group(1) if m else None
 
 
+def _snapshot_commit(text: str | None) -> str | None:
+    c = banner_commit(text)
+    if c:
+        return c
+    if not text:
+        return None
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(obj, dict):
+        commit = obj.get("commit")
+        if isinstance(commit, str) and COMMIT_RE.match(commit):
+            return commit
+    return None
+
+
 def strictly_older(root: Path, text: str | None, than: str | None) -> bool:
     """True only if ``text`` was provably computed at an ancestor of ``than``'s
     commit. Unknown or diverged history is never "older" (callers keep their
     preferred copy)."""
-    a, b = banner_commit(text), banner_commit(than)
+    a, b = _snapshot_commit(text), _snapshot_commit(than)
     if not a or not b:
         return False
     ra = git.run(root, "rev-parse", "-q", "--verify", a + "^{commit}", check=False).strip()
@@ -219,6 +247,28 @@ def lookup(root: Path, path: str, branch: str | None, base: str) -> tuple[str, s
         if hit:
             return hit
     return None
+
+
+def lookup_passes(root: Path, path: str, branch: str | None, base: str) -> list[tuple[dict, str]]:
+    """Return parsed pass records for ``path`` across branch and base refs
+    (local and fetched, ordered by preference)."""
+    out: list[tuple[dict, str]] = []
+    for b in ([branch] if branch else []) + ([base] if base != branch else []):
+        items: list[tuple[str, dict, str]] = []
+        for ref in (LOCAL_NS + b, ORIGIN_NS + b):
+            text = read_file(root, ref, path)
+            if text is None:
+                continue
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(data, dict):
+                items.append((text, data, ref))
+        if len(items) == 2 and strictly_older(root, items[0][0], items[1][0]):
+            items.reverse()
+        out.extend((data, ref) for _, data, ref in items)
+    return out
 
 
 def write_local(root: Path, branch: str, files: dict[str, str]) -> str:
@@ -349,7 +399,7 @@ def push_files(root: Path, remote: str, branch: str, files: dict[str, str]) -> s
     """Overlay ``files`` onto the server snapshot for ``branch``. Ours wins,
     except where the server's copy is provably newer (never regress)."""
     for p in files:
-        if not valid_cache_path(p):
+        if not valid_snapshot_path(p):
             raise CacheError(f"refusing to push {p!r}")
 
     def apply(cur):

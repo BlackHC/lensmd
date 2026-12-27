@@ -67,6 +67,42 @@ uv run lensmd check --all --force      # full audit of every lens
 uv run lensmd prompt <lens>            # print the exact prompt, for any other agent
 ```
 
+## Cost control, caching, and usage reporting
+
+Multi-turn agent audits over large PRs can burn substantial tokens if every
+push re-checks every touched lens on a flagship model. `lensmd` includes three
+built-in levers to keep CI fast and predictable:
+
+- **Skip unchanged passing lenses across CI pushes:** the `cache` job publishes
+  per-lens pass receipts (`.lenses/<name>.pass.json`) alongside lens caches to
+  `refs/lensmd/cache/<PR branch>` via `lensmd cache push --from-report`. On the
+  next push to the PR, `lensmd check` fetches those refs first and skips any
+  lens whose `(lens text + in-scope files)` SHA-256 fingerprint, agent, and
+  model match a previous pass. Fixing one failing lens in a 10-lens PR then
+  re-checks only that 1 lens. Pass `--force` to ignore cached passes.
+- **Pin a cost-effective model with `--model` or `LENS_MODEL`:** omitting
+  `--model` uses the CLI's default model (for example, `agy` defaults to a
+  flagship model, which adds up quickly on wide lenses). Set `LENS_MODEL` in
+  your workflow (for example from a repository variable `vars.LENSMD_MODEL`):
+
+  ```yaml
+  env:
+    LENS_MODEL: ${{ vars.LENSMD_MODEL }}
+  ```
+
+  Empty `LENS_MODEL` falls back to the harness default. Switching models
+  automatically invalidates prior pass receipts so lenses are re-checked with
+  the new model.
+- **Inspect duration and token usage on every run:** `lensmd check` records
+  `duration_s` and normalized `usage` (turns, input/cached/output/thinking
+  tokens, and cost when reported by `agy` or `claude`) in `lens-report.json`,
+  prints them per lens and in total, and writes a summary table to
+  `$GITHUB_STEP_SUMMARY`. Use that table to spot wide or slow lenses and split
+  them into narrower, folder-local scopes.
+- **Optional: gate draft PRs:** if developers push frequently to work-in-progress
+  PRs, add `&& !github.event.pull_request.draft` to the `check` job's `if:`
+  condition while keeping the free `lint` job running on every push.
+
 ## GitHub Copilot
 
 Copilot has no headless CLI-style gate in this setup yet, so it gets lenses

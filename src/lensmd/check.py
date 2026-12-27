@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -289,6 +290,13 @@ class Result:
     cache: str = ""
     cache_path: str = ""
     raw: str = ""
+    agent: str = ""
+    model: str | None = None
+    fingerprint: str = ""
+    commit: str = ""
+    cached: bool = False
+    duration_s: float = 0.0
+    usage: dict = field(default_factory=dict)
 
     def to_json(self) -> dict:
         return {k: v for k, v in self.__dict__.items() if k != "raw"}
@@ -321,7 +329,7 @@ def to_result(lens: Lens, obj: dict | None, raw: str) -> Result:
     if verdict == "pass" and any(f.get("severity") == "error" for f in findings):
         verdict = "fail"  # don't trust a pass that reports errors
     return Result(lens.path, verdict, obj.get("summary", ""), findings,
-                  obj.get("cache", ""), raw)
+                  obj.get("cache", ""), raw=raw)
 
 
 # No Bash at all: even "read-only" git subcommands accept --output=<file>.
@@ -560,14 +568,147 @@ def detect_agent() -> str:
     raise ValueError("no agent found: install claude, codex or agy, or pass --agent")
 
 
+def _num(val, *, as_float: bool = False):
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val) if as_float else int(val)
+    return None
+
+
+def _extract_claude_usage(stdout: str) -> dict:
+    try:
+        envelope = json.loads(stdout)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(envelope, dict):
+        return {}
+    u = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
+    out: dict = {}
+    for src, dst in (
+        ("input_tokens", "input_tokens"),
+        ("cache_read_input_tokens", "cached_input_tokens"),
+        ("cache_creation_input_tokens", "cache_creation_tokens"),
+        ("output_tokens", "output_tokens"),
+    ):
+        v = _num(u.get(src))
+        if v is not None:
+            out[dst] = v
+    turns = _num(envelope.get("num_turns"))
+    if turns is not None:
+        out["turns"] = turns
+    cost = _num(envelope.get("total_cost_usd"), as_float=True)
+    if cost is not None:
+        out["cost_usd"] = round(cost, 6)
+    return out
+
+
+def _extract_agy_usage(stdout: str) -> dict:
+    payload = _extract_agy_result(stdout)
+    if not isinstance(payload, dict):
+        return {}
+    u = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+    out: dict = {}
+    inp = _num(u.get("input_tokens"))
+    if inp is not None:
+        out["input_tokens"] = inp
+    for key in ("cache_read_tokens", "cached_input_tokens", "cache_read_input_tokens"):
+        cached = _num(u.get(key))
+        if cached is not None:
+            out["cached_input_tokens"] = cached
+            break
+    for key in ("output_tokens", "thinking_tokens", "total_tokens"):
+        v = _num(u.get(key))
+        if v is not None:
+            out[key] = v
+    turns = _num(payload.get("num_turns"))
+    if turns is not None:
+        out["turns"] = turns
+    cost = _num(payload.get("total_cost_usd"), as_float=True)
+    if cost is not None:
+        out["cost_usd"] = round(cost, 6)
+    return out
+
+
+def extract_usage(agent: str, raw: str) -> dict:
+    """Extract normalized token/turn/cost usage from a backend's raw output."""
+    if not raw:
+        return {}
+    stdout = raw.split("\n[stderr]\n", 1)[0]
+    if agent == "claude":
+        return _extract_claude_usage(stdout)
+    if agent == "agy":
+        return _extract_agy_usage(stdout)
+    return {}
+
+
+def _fmt_tok(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
+def format_usage(usage: dict) -> str:
+    """Render a normalized usage dict as a compact one-line summary."""
+    if not usage:
+        return ""
+    parts: list[str] = []
+    if usage.get("turns") is not None:
+        t = usage["turns"]
+        parts.append(f"{t} turn" if t == 1 else f"{t} turns")
+    in_tok = usage.get("input_tokens")
+    cached_tok = usage.get("cached_input_tokens")
+    if in_tok is not None or cached_tok:
+        in_str = f"{_fmt_tok(in_tok or 0)} in"
+        if cached_tok:
+            in_str += f" ({_fmt_tok(cached_tok)} cached)"
+        parts.append(in_str)
+    out_tok = usage.get("output_tokens")
+    think_tok = usage.get("thinking_tokens")
+    if out_tok is not None:
+        out_str = f"{_fmt_tok(out_tok)} out"
+        if think_tok:
+            out_str += f" ({_fmt_tok(think_tok)} think)"
+        parts.append(out_str)
+    if usage.get("cost_usd") is not None:
+        parts.append(f"${usage['cost_usd']:.2f}")
+    return ", ".join(parts)
+
+
+def sum_usage(results: list[Result]) -> dict:
+    """Aggregate numeric usage metrics across multiple Results."""
+    total: dict = {}
+    int_keys = ("turns", "input_tokens", "cached_input_tokens",
+                "cache_creation_tokens", "output_tokens", "thinking_tokens", "total_tokens")
+    for r in results:
+        u = r.usage or {}
+        for k in int_keys:
+            v = _num(u.get(k))
+            if v is not None:
+                total[k] = total.get(k, 0) + v
+        c = _num(u.get("cost_usd"), as_float=True)
+        if c is not None:
+            total["cost_usd"] = round(total.get("cost_usd", 0.0) + c, 6)
+    return total
+
+
 def verify(root: Path, lens: Lens, prompt: str, agent: str, model: str | None,
            timeout: int) -> Result:
+    t0 = time.monotonic()
     try:
         obj, raw = get_backend(agent)(root, prompt, model, timeout)
     except subprocess.TimeoutExpired:
-        return Result(lens.path, "error", f"agent timed out after {timeout}s")
+        r = Result(lens.path, "error", f"agent timed out after {timeout}s")
     except AgentError as e:
-        return Result(lens.path, "error", str(e), raw=e.raw)
+        r = Result(lens.path, "error", str(e), raw=e.raw)
     except (OSError, ValueError) as e:
-        return Result(lens.path, "error", str(e))
-    return to_result(lens, obj, raw)
+        r = Result(lens.path, "error", str(e))
+    else:
+        r = to_result(lens, obj, raw)
+    r.agent = agent
+    r.model = model
+    r.duration_s = round(time.monotonic() - t0, 2)
+    r.usage = extract_usage(agent, r.raw)
+    return r

@@ -642,3 +642,304 @@ def test_backend_selection_and_detect_agent(monkeypatch):
     with pytest.raises(ValueError, match="unknown agent"):
         lcheck.get_backend("gemini")
 
+
+# --------------------------------------------------------------------------- #
+# CI pass-cache persistence (refs/lensmd/cache/*) & usage reporting
+# --------------------------------------------------------------------------- #
+
+
+def test_ci_pass_cache_persists_across_ephemeral_runners(remote_pair, tmp_path, monkeypatch):
+    repo, other = remote_pair
+    # Add a second lens in `other/` on main so a PR can touch two lenses.
+    (repo / "other/other.lens.md").write_text("# Other\n\n- o is positive.\n")
+    sh(repo, "git", "add", "other/other.lens.md")
+    sh(repo, "git", "commit", "-qm", "add other lens")
+    sh(repo, "git", "push", "-q", "origin", "main")
+    base_sha = git.run(repo, "rev-parse", "HEAD").strip()
+
+    # PR branch touches both lenses.
+    sh(repo, "git", "checkout", "-qB", "feature", "main")
+    (repo / "pkg/api.py").write_text("x = 10\n")
+    (repo / "other/o.py").write_text("o = -1\n")
+    sh(repo, "git", "commit", "-qam", "pr commit 1")
+    sh(repo, "git", "push", "-qf", "origin", "feature")
+    head1 = git.run(repo, "rev-parse", "HEAD").strip()
+
+    # Fake `agy` backend: passes api.lens.md, fails other.lens.md on o = -1, emits usage.
+    called: list[str] = []
+    monkeypatch.setattr(lcheck.shutil, "which", lambda n: "/usr/bin/agy" if n == "agy" else None)
+
+    def fake_run_agy(root, prompt, model, timeout):
+        if "pkg/api.lens.md" in prompt:
+            called.append("pkg/api.lens.md")
+            out = {"verdict": "pass", "summary": "api ok", "findings": [], "cache": "api map"}
+        else:
+            called.append("other/other.lens.md")
+            verdict = "fail" if "o = -1" in (root / "other/o.py").read_text() else "pass"
+            findings = ([{"severity": "error", "kind": "drift", "claim": "o is positive",
+                          "file": "other/o.py", "line": 1, "explanation": "neg", "suggestion": "fix"}]
+                        if verdict == "fail" else [])
+            out = {"verdict": verdict, "summary": f"other {verdict}", "findings": findings, "cache": "other map"}
+        raw = json.dumps({
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "num_turns": 4,
+                "usage": {
+                    "input_tokens": 1200,
+                    "cache_read_tokens": 3000,
+                    "output_tokens": 250,
+                    "thinking_tokens": 100,
+                    "total_tokens": 4550,
+                },
+                "structured_output": out,
+            },
+        }) + "\n"
+        return out, raw
+
+    monkeypatch.setattr(lcheck, "run_agy", fake_run_agy)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_HEAD_REF", "feature")
+    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    monkeypatch.setenv("LENS_MODEL", "gemini-3.8-flash")
+
+    # Runner 1: check commit 1 (api passes, other fails), then CI cache job pushes report.
+    report1 = tmp_path / "report1.json"
+    summary1 = tmp_path / "summary1.md"
+    rc1 = cli.main([
+        "-C", str(repo), "check", "--agent", "agy", "--no-write-cache",
+        "--base", base_sha, "--head", head1,
+        "--report", str(report1), "--summary", str(summary1),
+    ])
+    assert rc1 == 1
+    assert set(called) == {"pkg/api.lens.md", "other/other.lens.md"}
+    assert cli.main([
+        "-C", str(repo), "cache", "push", "--branch", "feature", "--from-report", str(report1),
+    ]) == 0
+    rf = remote_files(repo, "feature")
+    assert "pkg/.lenses/api.cache.md" in rf
+    assert "pkg/.lenses/api.pass.json" in rf
+    assert "other/.lenses/other.cache.md" in rf
+    assert "other/.lenses/other.pass.json" not in rf  # failed lens has no pass receipt
+
+    # Push commit 2 fixing only other/o.py (still distinct from main's original content).
+    (repo / "other/o.py").write_text("o = 2\n")
+    sh(repo, "git", "commit", "-qam", "fix other")
+    sh(repo, "git", "push", "-q", "origin", "feature")
+    head2 = git.run(repo, "rev-parse", "HEAD").strip()
+
+    # Runner 2: fresh clone `other` (no local pass cache!), detached at head2 like actions/checkout.
+    sh(other, "git", "fetch", "-q", "origin")
+    sh(other, "git", "checkout", "-q", "--detach", head2)
+    assert not (git.git_dir(other) / "lensmd-pass-cache.json").exists()
+
+    called.clear()
+    report2 = tmp_path / "report2.json"
+    summary2 = tmp_path / "summary2.md"
+    rc2 = cli.main([
+        "-C", str(other), "check", "--agent", "agy", "--no-write-cache",
+        "--base", base_sha, "--head", head2,
+        "--report", str(report2), "--summary", str(summary2),
+    ])
+    assert rc2 == 0
+    # Only `other/other.lens.md` was checked; `pkg/api.lens.md` was skipped via refs/lensmd/origin/feature!
+    assert called == ["other/other.lens.md"]
+
+    rows = {r["lens"]: r for r in json.loads(report2.read_text())}
+    assert rows["pkg/api.lens.md"]["cached"] is True
+    assert rows["pkg/api.lens.md"]["verdict"] == "pass"
+    assert rows["other/other.lens.md"]["cached"] is False
+    assert rows["other/other.lens.md"]["model"] == "gemini-3.8-flash"
+    assert rows["other/other.lens.md"]["usage"]["input_tokens"] == 1200
+    assert rows["other/other.lens.md"]["usage"]["cached_input_tokens"] == 3000
+    assert rows["other/other.lens.md"]["usage"]["turns"] == 4
+
+    md = summary2.read_text()
+    assert "| Lens | Verdict | Time | Usage |" in md
+    assert "cached pass" in md
+    assert "4 turns, 1.2k in (3.0k cached), 250 out (100 think)" in md
+    assert "2/2 pass (1 cached)" in md
+
+
+def test_pass_cache_respects_model_agent_and_force(remote_pair, tmp_path, monkeypatch):
+    repo, _ = remote_pair
+    (repo / "pkg/api.py").write_text("x = 42\n")
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_verify(root, lens, prompt, agent, model, timeout):
+        calls.append((agent, model))
+        return lcheck.Result(lens.path, "pass", "ok", agent=agent, model=model, duration_s=1.0)
+
+    monkeypatch.setattr(cli, "verify", fake_verify)
+    monkeypatch.setattr(cli, "detect_agent", lambda: "agy")
+    monkeypatch.delenv("LENS_MODEL", raising=False)
+
+    # First check with default model (None)
+    assert cli.main(["-C", str(repo), "check", "--offline", "--summary", os.devnull]) == 0
+    assert calls == [("agy", None)]
+
+    # Empty LENS_MODEL still matches default model (None) -> cached pass
+    monkeypatch.setenv("LENS_MODEL", "")
+    assert cli.main(["-C", str(repo), "check", "--offline", "--summary", os.devnull]) == 0
+    assert len(calls) == 1
+
+    # Switching LENS_MODEL invalidates cached pass
+    monkeypatch.setenv("LENS_MODEL", "gemini-3.8-flash")
+    assert cli.main(["-C", str(repo), "check", "--offline", "--summary", os.devnull]) == 0
+    assert calls[-1] == ("agy", "gemini-3.8-flash")
+
+    # Same LENS_MODEL hits cache
+    assert cli.main(["-C", str(repo), "check", "--offline", "--summary", os.devnull]) == 0
+    assert len(calls) == 2
+
+    # --model overrides LENS_MODEL and invalidates cached pass
+    assert cli.main(["-C", str(repo), "check", "--offline", "--model", "gemini-4-neon",
+                     "--summary", os.devnull]) == 0
+    assert calls[-1] == ("agy", "gemini-4-neon")
+
+    # Switching agent invalidates cached pass
+    assert cli.main(["-C", str(repo), "check", "--offline", "--agent", "claude",
+                     "--model", "gemini-4-neon", "--summary", os.devnull]) == 0
+    assert calls[-1] == ("claude", "gemini-4-neon")
+
+    # --force ignores cached pass even when agent + model match
+    assert cli.main(["-C", str(repo), "check", "--offline", "--agent", "claude",
+                     "--model", "gemini-4-neon", "--force", "--summary", os.devnull]) == 0
+    assert len(calls) == 5
+
+
+def test_pass_receipt_lifecycle_and_validation(remote_pair, tmp_path, capsys):
+    repo, other = remote_pair
+    c0 = git.run(repo, "rev-parse", "HEAD").strip()
+    (repo / "pkg/api.py").write_text("x = 9\n")
+    sh(repo, "git", "commit", "-qam", "c1")
+    sh(repo, "git", "push", "-q", "origin", "main:feature")
+    c1 = git.run(repo, "rev-parse", "HEAD").strip()
+
+    pass_a = "pkg/.lenses/api.pass.json"
+    pass_b = "other/.lenses/other.pass.json"
+    fp = "a" * 64
+    older_rec = json.dumps({"lens": "pkg/api.lens.md", "fingerprint": fp, "verdict": "pass",
+                            "agent": "agy", "model": None, "commit": c0[:12], "checked_at": 100})
+    newer_rec = json.dumps({"lens": "pkg/api.lens.md", "fingerprint": fp, "verdict": "pass",
+                            "agent": "agy", "model": "flash", "commit": c1[:12], "checked_at": 200})
+
+    # Newest commit wins on push (older pass never regresses newer server pass)
+    lcache.push_files(repo, "origin", "feature", {pass_a: newer_rec, pass_b: newer_rec})
+    lcache.push_files(repo, "origin", "feature", {pass_a: older_rec})
+    assert json.loads(remote_files(repo, "feature")[pass_a])["commit"] == c1[:12]
+
+    # Merge copies .pass.json onto base; gc prunes orphaned .pass.json
+    assert lcache.merge(repo, "origin", "feature", "main") == "updated"
+    assert pass_a in remote_files(repo, "main") and pass_b in remote_files(repo, "main")
+    actions = lcache.gc(repo, "origin", "main", {A, pass_a})
+    assert f"prune main: {pass_b} (lens no longer exists)" in actions
+    assert pass_a in remote_files(repo, "main") and pass_b not in remote_files(repo, "main")
+
+    # cmd_status reports remote ref passes too
+    lcache.fetch(other)
+    # Build matching fingerprint in `other` after pulling main's commit
+    sh(other, "git", "fetch", "-q", "origin")
+    sh(other, "git", "checkout", "-q", "--detach", c1)
+    lens_obj = parse_lens("pkg/api.lens.md", (other / "pkg/api.lens.md").read_text())
+    real_fp = cli.fingerprint(other, lens_obj, git.list_files(other))
+    real_rec = json.dumps({"lens": "pkg/api.lens.md", "fingerprint": real_fp, "verdict": "pass",
+                           "agent": "agy", "model": "flash", "commit": c1[:12], "checked_at": 200})
+    lcache.push_files(repo, "origin", "main", {pass_a: real_rec})
+    lcache.fetch(other)
+    assert cli.main(["-C", str(other), "status"]) == 0
+    assert "fresh (passed with agy/flash" in capsys.readouterr().out
+
+    # Invalid .pass.json paths are refused by make_snapshot
+    for bad in ["../x.pass.json", ".lenses/../../x.pass.json", "pkg/.lenses/Bad.pass.json"]:
+        with pytest.raises(lcache.CacheError):
+            lcache.make_snapshot(repo, {bad: "{}"}, "m")
+
+    # _passes_from_report rejects failed, cached, bad-fingerprint, and path-traversal entries
+    report = tmp_path / "r.json"
+    report.write_text(json.dumps([
+        {"lens": "pkg/api.lens.md", "verdict": "pass", "fingerprint": fp, "agent": "agy",
+         "model": "flash", "commit": c1[:12], "cached": False},
+        {"lens": "pkg/api.lens.md", "verdict": "pass", "fingerprint": fp, "agent": "agy", "cached": True},
+        {"lens": "pkg/api.lens.md", "verdict": "fail", "fingerprint": fp, "agent": "agy"},
+        {"lens": "pkg/api.lens.md", "verdict": "pass", "fingerprint": "not-sha256", "agent": "agy"},
+        {"lens": "../evil.lens.md", "verdict": "pass", "fingerprint": fp, "agent": "agy"},
+    ]))
+    passes = cli._passes_from_report(str(report))
+    assert list(passes) == [pass_a]
+    parsed = json.loads(passes[pass_a])
+    assert parsed["fingerprint"] == fp and parsed["agent"] == "agy" and parsed["model"] == "flash"
+
+
+def test_usage_extraction_formatting_and_to_result_cache_path(tmp_path, monkeypatch):
+    # to_result must not leak raw into cache_path
+    r_ok = to_result(LENS, {"verdict": "pass", "summary": "ok", "findings": [], "cache": ""}, "RAW-OUT")
+    assert r_ok.cache_path == "" and r_ok.raw == "RAW-OUT"
+
+    # Claude usage extraction
+    claude_stdout = json.dumps({
+        "type": "result",
+        "num_turns": 6,
+        "total_cost_usd": 0.0421,
+        "usage": {
+            "input_tokens": 1200,
+            "cache_read_input_tokens": 25000,
+            "cache_creation_input_tokens": 5000,
+            "output_tokens": 450,
+        },
+        "structured_output": {"verdict": "pass", "summary": "ok", "findings": [], "cache": ""},
+    })
+    cu = lcheck.extract_usage("claude", claude_stdout + "\n[stderr]\nwarn")
+    assert cu == {
+        "input_tokens": 1200,
+        "cached_input_tokens": 25000,
+        "cache_creation_tokens": 5000,
+        "output_tokens": 450,
+        "turns": 6,
+        "cost_usd": 0.0421,
+    }
+    assert lcheck.format_usage(cu) == "6 turns, 1.2k in (25.0k cached), 450 out, $0.04"
+
+    # agy usage extraction works even when agy aborts on denied_actions (AgentError)
+    monkeypatch.setattr(lcheck.shutil, "which", lambda n: "/usr/bin/agy" if n == "agy" else None)
+    agy_line = json.dumps({
+        "event": "result",
+        "result": {
+            "status": "SUCCESS",
+            "response": "",
+            "num_turns": 23,
+            "denied_actions": [{"action": "read_file", "target": ".git/HEAD"}],
+            "usage": {
+                "input_tokens": 71549,
+                "cache_read_tokens": 33743,
+                "output_tokens": 1624,
+                "thinking_tokens": 791,
+                "total_tokens": 106916,
+            },
+        },
+    }) + "\n"
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=agy_line, stderr=""),
+    )
+    r_err = lcheck.verify(tmp_path, LENS, "prompt", "agy", "gemini-4-hydrogen", 60)
+    assert r_err.verdict == "error"
+    assert r_err.agent == "agy" and r_err.model == "gemini-4-hydrogen"
+    assert r_err.usage["input_tokens"] == 71549
+    assert r_err.usage["cached_input_tokens"] == 33743
+    assert r_err.usage["thinking_tokens"] == 791
+    assert r_err.usage["turns"] == 23
+    assert lcheck.format_usage(r_err.usage) == "23 turns, 71.5k in (33.7k cached), 1.6k out (791 think)"
+
+    # sum_usage aggregates across results
+    tot = lcheck.sum_usage([
+        lcheck.Result("a.lens.md", "pass", "ok", usage=cu),
+        r_err,
+    ])
+    assert tot["turns"] == 29
+    assert tot["input_tokens"] == 72749
+    assert tot["cached_input_tokens"] == 58743
+    assert tot["output_tokens"] == 2074
+    assert tot["cost_usd"] == 0.0421
+
+
