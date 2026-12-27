@@ -1,0 +1,255 @@
+{
+ "agent": "claude",
+ "checked_at": 1798402142,
+ "commit": "7d66fd927871",
+ "evidence": [
+  {
+   "citations": [
+    {
+     "end_line": 5,
+     "file": ".github/workflows/lenses.yml",
+     "start_line": 3
+    },
+    {
+     "end_line": 14,
+     "file": ".github/workflows/lensmd-cache.yml",
+     "start_line": 9
+    },
+    {
+     "end_line": 13,
+     "file": ".github/workflows/pages.yml",
+     "start_line": 6
+    },
+    {
+     "end_line": 9,
+     "file": ".github/workflows/publish.yml",
+     "start_line": 6
+    },
+    {
+     "end_line": 20,
+     "file": ".github/workflows/canary.yml",
+     "start_line": 3
+    }
+   ],
+   "claim": "No workflow triggers on `pull_request_target`.",
+   "reasoning": "These are the complete `on:` blocks of all five workflows. They use only pull_request, push, release, schedule and workflow_dispatch."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 8,
+     "file": ".github/workflows/lenses.yml",
+     "start_line": 7
+    },
+    {
+     "end_line": 138,
+     "file": ".github/workflows/lenses.yml",
+     "start_line": 98
+    },
+    {
+     "end_line": 54,
+     "file": ".github/workflows/lensmd-cache.yml",
+     "start_line": 16
+    },
+    {
+     "end_line": 16,
+     "file": ".github/workflows/pages.yml",
+     "start_line": 15
+    },
+    {
+     "end_line": 12,
+     "file": ".github/workflows/publish.yml",
+     "start_line": 11
+    },
+    {
+     "end_line": 23,
+     "file": ".github/workflows/canary.yml",
+     "start_line": 22
+    }
+   ],
+   "claim": "The default token is `contents: read` at the workflow level; only lens-cache jobs get `contents: write`, per job, and they hold no agent credentials and run no agent.",
+   "reasoning": "Every workflow sets contents: read at top level. contents: write appears only on the `cache`, `closed` and `gc` jobs, whose env holds at most branch names and whose steps run only `lensmd cache` commands and git ls-remote."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 103,
+     "file": ".github/workflows/lenses.yml",
+     "start_line": 100
+    },
+    {
+     "end_line": 27,
+     "file": ".github/workflows/lensmd-cache.yml",
+     "start_line": 25
+    },
+    {
+     "end_line": 54,
+     "file": ".github/workflows/lensmd-cache.yml",
+     "start_line": 45
+    }
+   ],
+   "claim": "PR-triggered cache jobs run only when the PR's head repository is this repository; the gc job takes no PR input.",
+   "reasoning": "Both PR-triggered jobs require head.repo.full_name == github.repository. gc excludes pull_request events and references no PR fields."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 45,
+     "file": ".github/workflows/pages.yml",
+     "start_line": 6
+    }
+   ],
+   "claim": "`pages.yml` runs only on push to main or workflow_dispatch, holds no secrets, and only `deploy` has `pages: write` and `id-token: write`.",
+   "reasoning": "The triggers are push to main and workflow_dispatch. No secrets are referenced, `build` has no permissions block, and `deploy` is granted exactly pages: write and id-token: write."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 45,
+     "file": ".github/workflows/publish.yml",
+     "start_line": 6
+    }
+   ],
+   "claim": "`publish.yml` runs only on release published or workflow_dispatch, holds no secrets, `build` uses contents: read, and only `publish` has `id-token: write` in the `pypi` environment.",
+   "reasoning": "The triggers match and no secrets are referenced. `build` inherits contents: read, and `publish` has only id-token: write with environment name pypi."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 48,
+     "file": ".github/workflows/canary.yml",
+     "start_line": 3
+    },
+    {
+     "end_line": 86,
+     "file": ".github/workflows/canary.yml",
+     "start_line": 57
+    },
+    {
+     "end_line": 137,
+     "file": ".github/workflows/canary.yml",
+     "start_line": 95
+    }
+   ],
+   "claim": "`canary.yml` runs only on schedule or workflow_dispatch, uses `contents: read` only, passes inputs via environment variables, and scopes each job to its own API key secrets.",
+   "reasoning": "No job overrides the read-only permissions. Inputs reach scripts through REQUESTED_AGENT and LENS_CANARY_MODEL, and no run script interpolates an expression. The claude job has only Anthropic secrets, codex only the OpenAI key, and agy only the Gemini key."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 138,
+     "file": ".github/workflows/lenses.yml",
+     "start_line": 111
+    },
+    {
+     "end_line": 43,
+     "file": ".github/workflows/lensmd-cache.yml",
+     "start_line": 35
+    },
+    {
+     "end_line": 53,
+     "file": ".github/workflows/lensmd-cache.yml",
+     "start_line": 51
+    }
+   ],
+   "claim": "Lens-cache jobs run `lensmd` from a trusted commit, except on a bootstrap PR, where a warning is logged.",
+   "reasoning": "`cache` checks out base.sha and uses the PR head only when the base has no lensmd project, after emitting a warning. `closed` checks out the base ref with no PR fallback, and gc uses the default checkout of the scheduled or dispatched ref."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 105,
+     "file": ".github/workflows/lenses.yml",
+     "start_line": 95
+    }
+   ],
+   "claim": "The cache-publishing job is non-fatal (`continue-on-error`).",
+   "reasoning": "The `cache` job sets continue-on-error: true. Its comment says it is never a required check, though that part is a repository setting and cannot be confirmed from these files."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 43,
+     "file": ".github/workflows/lenses.yml",
+     "start_line": 15
+    }
+   ],
+   "claim": "Work that needs no secrets runs in a job with no access to agent credentials.",
+   "reasoning": "Unit tests, `lensmd lint` and `lensmd affected` run in `lint`, which has no env or secrets. The agent credentials are declared at job level on `check` only."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 33,
+     "file": ".github/workflows/lenses.yml",
+     "start_line": 28
+    },
+    {
+     "end_line": 87,
+     "file": ".github/workflows/lenses.yml",
+     "start_line": 82
+    },
+    {
+     "end_line": 109,
+     "file": ".github/workflows/lenses.yml",
+     "start_line": 108
+    },
+    {
+     "end_line": 138,
+     "file": ".github/workflows/lenses.yml",
+     "start_line": 134
+    },
+    {
+     "end_line": 43,
+     "file": ".github/workflows/lensmd-cache.yml",
+     "start_line": 31
+    }
+   ],
+   "claim": "Branch names reach shell scripts only through environment variables.",
+   "reasoning": "Scripts use $HEAD_REF and $BASE_REF from env. The only expressions interpolated into run scripts are base/head commit SHAs and a step output limited to '.' or '.lens-tool'."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 80,
+     "file": ".github/workflows/lenses.yml",
+     "start_line": 73
+    }
+   ],
+   "claim": "The agent job fails with a clear, actionable message when neither credential is configured.",
+   "reasoning": "When both variables are empty the step prints an ::error with the exact `gh secret set` commands and exits 1."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 38,
+     "file": ".github/workflows/lenses.yml",
+     "start_line": 35
+    },
+    {
+     "end_line": 87,
+     "file": ".github/workflows/lenses.yml",
+     "start_line": 82
+    }
+   ],
+   "claim": "The agent check only runs for lenses affected by the PR's base...head diff.",
+   "reasoning": "The job runs only on pull_request and passes the PR's base and head SHAs to `lensmd check`; the new --verify-witness flag leaves those arguments unchanged. The selection itself is implemented in the Python tool, outside this lens's scope."
+  },
+  {
+   "citations": [
+    {
+     "end_line": 87,
+     "file": ".github/workflows/lenses.yml",
+     "start_line": 53
+    }
+   ],
+   "claim": "The agent job runs the lens tool from the PR's base commit, except on a bootstrap PR, which logs a warning; fork PRs get no agent check.",
+   "reasoning": "The base commit is checked out into .lens-tool and LENS_TOOL points there unless the base has no lensmd project, in which case a warning is emitted and the PR's copy is used. Fork PRs receive no secrets, so the credentials step exits before the agent step."
+  }
+ ],
+ "fingerprint": "77bcd8be9d4f81f52fe37aa7d233ebc3878bb2ba1b20f44b8fd946f525d79175",
+ "lens": ".github/workflows/presubmit.lens.md",
+ "model": "claude-opus-5-6",
+ "summary": "The change adds four non-secret model/effort env vars and `--verify-witness` to the lenses.yml `check` job. Triggers, permissions, secret scoping, base-commit tool selection and affected-only selection are unchanged, and all five workflow files still agree with the lens. Three things cannot be confirmed from the workflow files: whether the cache job is a required check (a repository setting), whether `lensmd cache` writes only `refs/lensmd/cache/*`, and how `lensmd check` selects affected lenses (both in the Python tool, out of scope).",
+ "verdict": "pass"
+}
