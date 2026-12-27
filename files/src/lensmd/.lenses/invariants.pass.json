@@ -1,0 +1,10 @@
+{
+ "agent": "claude",
+ "checked_at": 1798400927,
+ "commit": "78351076fc0b",
+ "fingerprint": "f417de410a68cb27e7f795ddc56b496749e9cca48091717da7ceedbc52a9e2ae",
+ "lens": "src/lensmd/invariants.lens.md",
+ "model": null,
+ "origin": "local",
+ "verdict": "pass"
+}
