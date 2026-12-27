@@ -67,13 +67,13 @@ lensmd is the thing that enforces lenses, so it gets one too.
 - `lensmd check` writes into the working tree only the files named by
   `--report`/`--summary`. Its pass cache lives in the git directory and, per
   branch, in the hidden cache refs (never in any branch's tree); cached passes
-  only match when the content fingerprint, agent, and model all match (and
-  under `--verify-witness`, only CI-origin passes skip the judge, and those
-  that were themselves witness-judged must also match the judge model), and
-  `--force` bypasses cached passes and witnesses. `lensmd new` and
-  `lensmd copilot` are the only other commands that write working-tree files.
-  `lensmd copilot` only removes files it generated itself (recognised by its
-  marker comment).
+  only match when the content fingerprint, agent, model, and effort all match
+  (and under `--verify-witness`, only CI-origin passes skip the judge, and
+  those that were themselves witness-judged must also match the judge model and
+  judge effort), and `--force` bypasses cached passes and witnesses.
+  `lensmd new` and `lensmd copilot` are the only other commands that write
+  working-tree files. `lensmd copilot` only removes files it generated itself
+  (recognised by its marker comment).
 
 ## Lens caches live in hidden git refs
 

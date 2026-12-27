@@ -23,12 +23,14 @@ ICON = {"pass": "✅", "fail": "❌", "uncertain": "⚠️", "error": "💥", "c
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _agent_label(agent: str, model: str | None) -> str:
-    return f"{agent}/{model}" if model else agent
+def _agent_label(agent: str, model: str | None, effort: str | None = None) -> str:
+    base = f"{agent}/{model}" if model else agent
+    return f"{base} ({effort})" if effort else base
 
 
 def _pass_matches(hit: dict | None, fp: str, agent: str, model: str | None, *,
-                  require_ci: bool = False, judge_model: str | None = None) -> bool:
+                  effort: str | None = None, require_ci: bool = False,
+                  judge_model: str | None = None, judge_effort: str | None = None) -> bool:
     if not isinstance(hit, dict):
         return False
     if hit.get("verdict") != "pass" or hit.get("fingerprint") != fp:
@@ -37,23 +39,30 @@ def _pass_matches(hit: dict | None, fp: str, agent: str, model: str | None, *,
         return False
     if (hit.get("model") or None) != (model or None):
         return False
+    if (hit.get("effort") or None) != (effort or None):
+        return False
     if require_ci:
         if hit.get("origin") != "ci":
             return False
-        if hit.get("verified_by") == "witness" and (hit.get("judge_model") or None) != (judge_model or None):
-            return False
+        if hit.get("verified_by") == "witness":
+            if (hit.get("judge_model") or None) != (judge_model or None):
+                return False
+            if (hit.get("judge_effort") or None) != (judge_effort or None):
+                return False
     return True
 
 
 def _pass_record(lens_path: str, fp: str, agent: str, model: str | None,
-                 commit: str, checked_at: int, *, origin: str = "local",
-                 verified_by: str = "", judge_model: str | None = None) -> dict:
+                 commit: str, checked_at: int, *, effort: str | None = None,
+                 origin: str = "local", verified_by: str = "",
+                 judge_model: str | None = None, judge_effort: str | None = None) -> dict:
     rec: dict = {
         "lens": lens_path,
         "fingerprint": fp,
         "verdict": "pass",
         "agent": agent,
         "model": model or None,
+        "effort": effort or None,
         "origin": origin,
         "checked_at": checked_at,
     }
@@ -63,6 +72,7 @@ def _pass_record(lens_path: str, fp: str, agent: str, model: str | None,
         rec["verified_by"] = verified_by
     if verified_by == "witness":
         rec["judge_model"] = judge_model or None
+        rec["judge_effort"] = judge_effort or None
     return rec
 
 
@@ -150,15 +160,19 @@ class Ctx:
 
     def find_pass_hit(self, lens: Lens, local_cache: dict, fp: str,
                       agent: str, model: str | None, *,
+                      effort: str | None = None,
                       require_ci: bool = False,
-                      judge_model: str | None = None) -> tuple[dict, str] | None:
+                      judge_model: str | None = None,
+                      judge_effort: str | None = None) -> tuple[dict, str] | None:
         hit = local_cache.get(lens.path)
-        if _pass_matches(hit, fp, agent, model, require_ci=require_ci, judge_model=judge_model):
+        if _pass_matches(hit, fp, agent, model, effort=effort,
+                         require_ci=require_ci, judge_model=judge_model, judge_effort=judge_effort):
             return hit, "local"
         for data, ref in self.pass_entries_for(lens):
             if data.get("lens") and data.get("lens") != lens.path:
                 continue
-            if _pass_matches(data, fp, agent, model, require_ci=require_ci, judge_model=judge_model):
+            if _pass_matches(data, fp, agent, model, effort=effort,
+                             require_ci=require_ci, judge_model=judge_model, judge_effort=judge_effort):
                 return data, ref
         return None
 
@@ -325,9 +339,12 @@ def cmd_check(ctx: Ctx, args) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
     model = args.model or os.environ.get("LENS_MODEL") or None
+    effort = getattr(args, "effort", None) or os.environ.get("LENS_EFFORT") or None
     verify_w = bool(getattr(args, "verify_witness", False))
     judge_model = (getattr(args, "judge_model", None)
                    or os.environ.get("LENS_JUDGE_MODEL") or model)
+    judge_effort = (getattr(args, "judge_effort", None)
+                    or os.environ.get("LENS_JUDGE_EFFORT") or effort)
 
     if not args.offline:
         ctx.fetch_caches()
@@ -338,15 +355,16 @@ def cmd_check(ctx: Ctx, args) -> int:
     for lens, a in targets:
         fp = fingerprint(ctx.root, lens, ctx.files)
         matched = None if args.force else ctx.find_pass_hit(
-            lens, cache, fp, agent, model, require_ci=verify_w, judge_model=judge_model,
+            lens, cache, fp, agent, model, effort=effort,
+            require_ci=verify_w, judge_model=judge_model, judge_effort=judge_effort,
         )
         if matched:
             hit, source = matched
-            label = _agent_label(hit.get("agent") or agent, hit.get("model"))
+            label = _agent_label(hit.get("agent") or agent, hit.get("model"), hit.get("effort"))
             src_note = "" if source == "local" else f", {source}"
             results.append(Result(
                 lens.path, "pass", f"cached pass ({label}{src_note}, unchanged since)",
-                agent=agent, model=model, fingerprint=fp, cached=True, verified_by="cache",
+                agent=agent, model=model, effort=effort, fingerprint=fp, cached=True, verified_by="cache",
             ))
             print(f"{ICON['cached']} {lens.path}: unchanged since last pass{src_note} (use --force to re-check)")
             if source != "local":
@@ -356,8 +374,8 @@ def cmd_check(ctx: Ctx, args) -> int:
 
     if todo:
         head_commit = git.run(ctx.root, "rev-parse", head or "HEAD").strip()
-        label = _agent_label(agent, model)
-        mode_note = f" (witness judge: {_agent_label(agent, judge_model)})" if verify_w else ""
+        label = _agent_label(agent, model, effort)
+        mode_note = f" (witness judge: {_agent_label(agent, judge_model, judge_effort)})" if verify_w else ""
         print(f"checking {len(todo)} lens(es) with {label}{mode_note}...", file=sys.stderr)
 
         def work(item):
@@ -371,17 +389,26 @@ def cmd_check(ctx: Ctx, args) -> int:
                     wprompt = build_witness_prompt(
                         ctx.root, a, lens, ctx.files, base, head, witness, excerpts, evidence,
                     )
-                    wr = verify_witness(ctx.root, lens, wprompt, agent, judge_model, args.timeout)
+                    if judge_effort:
+                        wr = verify_witness(ctx.root, lens, wprompt, agent, judge_model,
+                                            args.timeout, effort=judge_effort)
+                    else:
+                        wr = verify_witness(ctx.root, lens, wprompt, agent, judge_model, args.timeout)
                     if wr.verdict in ("pass", "fail"):
-                        # Keep the check's configured model for pass-cache keying and
-                        # attach judge_model via summary/usage metadata.
+                        # Keep the check's configured model/effort for pass-cache keying and
+                        # attach judge_model/judge_effort for witness metadata.
                         wr.model = model
+                        wr.effort = effort
                         wr.judge_model = judge_model
+                        wr.judge_effort = judge_effort
                         return lens, fp, wr, time.monotonic() - t0
                     print(f"note: escalating {lens.path} from {wref} to full check ({wr.summary})",
                           file=sys.stderr)
             prompt = build_prompt(ctx.root, a, lens, ctx.files, base, head, ctx.cache_for(lens))
-            r = verify(ctx.root, lens, prompt, agent, model, args.timeout)
+            if effort:
+                r = verify(ctx.root, lens, prompt, agent, model, args.timeout, effort=effort)
+            else:
+                r = verify(ctx.root, lens, prompt, agent, model, args.timeout)
             if wr is not None:
                 r.duration_s = round(r.duration_s + wr.duration_s, 2)
                 r.usage = sum_usage([wr, r])
@@ -400,8 +427,9 @@ def cmd_check(ctx: Ctx, args) -> int:
                     origin = "ci" if is_ci else "local"
                     rec = _pass_record(
                         lens.path, fp, agent, model, head_commit, now,
-                        origin=origin, verified_by=r.verified_by,
+                        effort=effort, origin=origin, verified_by=r.verified_by,
                         judge_model=getattr(r, "judge_model", None),
+                        judge_effort=getattr(r, "judge_effort", None),
                     )
                     cache[lens.path] = rec
                     snapshot_updates[lens.pass_path] = json.dumps(rec, indent=1, sort_keys=True) + "\n"
@@ -543,7 +571,7 @@ def cmd_status(ctx: Ctx, args) -> int:
                       if d.get("verdict") == "pass" and d.get("fingerprint") == fp), None)
         if fresh:
             hit, src = fresh
-            label = _agent_label(hit.get("agent") or "?", hit.get("model"))
+            label = _agent_label(hit.get("agent") or "?", hit.get("model"), hit.get("effort"))
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(hit.get("checked_at", 0)))
             src_note = "" if src == "local" else f", {src}"
             state = f"fresh (passed with {label} {when}{src_note})"
@@ -654,12 +682,16 @@ def _passes_from_report(path: str) -> dict[str, str]:
         if not isinstance(checked_at, int) or isinstance(checked_at, bool):
             checked_at = now
         model = r.get("model") if isinstance(r.get("model"), str) and r.get("model") else None
+        effort = r.get("effort") if isinstance(r.get("effort"), str) and r.get("effort") else None
         verified_by = r.get("verified_by") if isinstance(r.get("verified_by"), str) else ""
         judge_model = r.get("judge_model") if isinstance(r.get("judge_model"), str) and r.get("judge_model") else None
+        judge_effort = (r.get("judge_effort")
+                        if isinstance(r.get("judge_effort"), str) and r.get("judge_effort") else None)
         origin = "ci" if os.environ.get("GITHUB_ACTIONS") == "true" else "local"
         rec = _pass_record(
             lens, fp, agent, model, commit, checked_at,
-            origin=origin, verified_by=verified_by, judge_model=judge_model,
+            effort=effort, origin=origin, verified_by=verified_by,
+            judge_model=judge_model, judge_effort=judge_effort,
         )
         files[pp] = json.dumps(rec, indent=1, sort_keys=True) + "\n"
     return files
@@ -825,10 +857,13 @@ def main(argv: list[str] | None = None) -> int:
         if name == "check":
             p.add_argument("--agent", help="claude | codex | agy | cmd:<command> (default: $LENS_AGENT or auto)")
             p.add_argument("--model", help="model override (default: $LENS_MODEL)")
+            p.add_argument("--effort", help="reasoning effort override for claude/agy (default: $LENS_EFFORT)")
             p.add_argument("--verify-witness", action="store_true",
                            help="verify pushed witnesses with a single tool-free judge call (escalates on doubt)")
             p.add_argument("--judge-model",
                            help="model override for --verify-witness judge (default: $LENS_JUDGE_MODEL or --model)")
+            p.add_argument("--judge-effort",
+                           help="effort override for --verify-witness judge (default: $LENS_JUDGE_EFFORT or --effort)")
             p.add_argument("-j", "--jobs", type=int, default=4)
             p.add_argument("--timeout", type=int, default=900, help="seconds per lens")
             p.add_argument("--force", action="store_true", help="ignore cached passes and witnesses")

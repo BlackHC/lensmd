@@ -552,11 +552,13 @@ class Result:
     raw: str = ""
     agent: str = ""
     model: str | None = None
+    effort: str | None = None
     fingerprint: str = ""
     commit: str = ""
     cached: bool = False
     verified_by: str = ""  # "" | "cache" | "witness"
     judge_model: str | None = None
+    judge_effort: str | None = None
     evidence: list = field(default_factory=list)
     duration_s: float = 0.0
     usage: dict = field(default_factory=dict)
@@ -625,7 +627,8 @@ READ_ONLY_TOOLS = ["Read", "Grep", "Glob"]
 
 
 def run_claude(root: Path, prompt: str, model: str | None, timeout: int, *,
-               schema: dict = VERDICT_SCHEMA, no_tools: bool = False) -> tuple[dict | None, str]:
+               schema: dict = VERDICT_SCHEMA, no_tools: bool = False,
+               effort: str | None = None) -> tuple[dict | None, str]:
     cmd = [
         "claude", "-p",
         "--output-format", "json",
@@ -644,6 +647,8 @@ def run_claude(root: Path, prompt: str, model: str | None, timeout: int, *,
     ]
     if model:
         cmd += ["--model", model]
+    if effort:
+        cmd += ["--effort", effort]
     proc = subprocess.run(cmd, cwd=root, input=prompt, capture_output=True,
                           text=True, timeout=timeout)
     raw = proc.stdout + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
@@ -793,7 +798,8 @@ def _parse_agy_stream(stdout: str) -> dict | None:
 
 
 def run_agy(root: Path, prompt: str, model: str | None, timeout: int, *,
-            schema: dict = VERDICT_SCHEMA, no_tools: bool = False) -> tuple[dict | None, str]:
+            schema: dict = VERDICT_SCHEMA, no_tools: bool = False,
+            effort: str | None = None) -> tuple[dict | None, str]:
     with tempfile.TemporaryDirectory() as tmp:
         schema_path = Path(tmp, "schema.json")
         schema_path.write_text(json.dumps(schema))
@@ -807,7 +813,10 @@ def run_agy(root: Path, prompt: str, model: str | None, timeout: int, *,
             "--settings", str(settings),
         ]
         if no_tools:
-            cmd += ["--disable-slash-commands", "--effort", "low"]
+            cmd += ["--disable-slash-commands"]
+        eff = effort or ("low" if no_tools else None)
+        if eff:
+            cmd += ["--effort", eff]
         if model:
             cmd += ["--model", model]
         payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
@@ -999,11 +1008,18 @@ def sum_usage(results: list[Result]) -> dict:
     return total
 
 
+EFFORT_AGENTS = {"claude", "agy"}
+
+
 def verify(root: Path, lens: Lens, prompt: str, agent: str, model: str | None,
-           timeout: int) -> Result:
+           timeout: int, *, effort: str | None = None) -> Result:
     t0 = time.monotonic()
     try:
-        obj, raw = get_backend(agent)(root, prompt, model, timeout)
+        backend = get_backend(agent)
+        if effort and agent in EFFORT_AGENTS:
+            obj, raw = backend(root, prompt, model, timeout, effort=effort)
+        else:
+            obj, raw = backend(root, prompt, model, timeout)
     except subprocess.TimeoutExpired:
         r = Result(lens.path, "error", f"agent timed out after {timeout}s")
     except AgentError as e:
@@ -1014,6 +1030,7 @@ def verify(root: Path, lens: Lens, prompt: str, agent: str, model: str | None,
         r = to_result(lens, obj, raw)
     r.agent = agent
     r.model = model
+    r.effort = effort
     r.duration_s = round(time.monotonic() - t0, 2)
     r.usage = extract_usage(agent, r.raw)
     return r
@@ -1023,20 +1040,24 @@ TOOL_FREE_AGENTS = {"claude", "agy"}
 
 
 def verify_witness(root: Path, lens: Lens, prompt: str, agent: str, model: str | None,
-                   timeout: int) -> Result:
+                   timeout: int, *, effort: str | None = None) -> Result:
     """Run a single-shot, tool-free witness judge; errors or unsupported
     backends fail closed by escalating."""
     if agent not in TOOL_FREE_AGENTS:
         return Result(
             lens.path, "escalate",
             f"backend {agent!r} does not support tool-free witness judging",
-            agent=agent, model=model, verified_by="witness",
+            agent=agent, model=model, judge_effort=effort, verified_by="witness",
         )
     t0 = time.monotonic()
     try:
         backend = get_backend(agent)
-        obj, raw = backend(root, prompt, model, timeout,
-                           schema=WITNESS_VERDICT_SCHEMA, no_tools=True)
+        if effort:
+            obj, raw = backend(root, prompt, model, timeout,
+                               schema=WITNESS_VERDICT_SCHEMA, no_tools=True, effort=effort)
+        else:
+            obj, raw = backend(root, prompt, model, timeout,
+                               schema=WITNESS_VERDICT_SCHEMA, no_tools=True)
     except subprocess.TimeoutExpired:
         r = Result(lens.path, "escalate", f"witness judge timed out after {timeout}s",
                    verified_by="witness")
@@ -1048,6 +1069,7 @@ def verify_witness(root: Path, lens: Lens, prompt: str, agent: str, model: str |
         r = to_witness_result(lens, obj, raw)
     r.agent = agent
     r.model = model
+    r.judge_effort = effort
     r.duration_s = round(time.monotonic() - t0, 2)
     r.usage = extract_usage(agent, r.raw)
     return r

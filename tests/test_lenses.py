@@ -1234,4 +1234,66 @@ def test_witness_verification_end_to_end_escalation_and_lifecycle(remote_pair, t
         lcache.make_snapshot(repo, {"../bad.witness.json": "{}"}, "m")
 
 
+def test_effort_flags_and_pass_cache_invalidation(remote_pair, tmp_path, monkeypatch):
+    repo, _ = remote_pair
+    seen_cmds = []
 
+    def fake_run(cmd, cwd, input, capture_output, text, timeout):
+        seen_cmds.append(cmd)
+        if cmd[0] == "claude":
+            env = {"structured_output": {"verdict": "pass", "summary": "ok", "findings": [], "cache": "", "evidence": []}}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(env), stderr="")
+        line = json.dumps({"event": "result", "result": {
+            "status": "SUCCESS",
+            "structured_output": {"verdict": "pass", "summary": "ok", "findings": [], "cache": "", "evidence": []},
+        }}) + "\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=line, stderr="")
+
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "run", fake_run)
+        lcheck.run_claude(tmp_path, "P", "claude-opus-5-6", 60, effort="medium")
+        assert seen_cmds[-1][seen_cmds[-1].index("--effort") + 1] == "medium"
+        lcheck.run_claude(tmp_path, "P", "claude-opus-5-6", 60, schema=lcheck.WITNESS_VERDICT_SCHEMA,
+                          no_tools=True, effort="medium")
+        assert seen_cmds[-1][seen_cmds[-1].index("--effort") + 1] == "medium"
+        assert seen_cmds[-1][seen_cmds[-1].index("--tools") + 1] == ""
+
+        lcheck.run_agy(tmp_path, "P", "gemini-3.8-flash", 60, effort="high")
+        assert seen_cmds[-1][seen_cmds[-1].index("--effort") + 1] == "high"
+        lcheck.run_agy(tmp_path, "P", "gemini-3.8-flash", 60, schema=lcheck.WITNESS_VERDICT_SCHEMA,
+                       no_tools=True, effort="medium")
+        assert seen_cmds[-1][seen_cmds[-1].index("--effort") + 1] == "medium"
+
+    # Pass cache invalidates when LENS_EFFORT / --effort changes
+    (repo / "pkg/api.py").write_text("x = 77\n")
+    calls: list[tuple[str | None, str | None]] = []
+
+    def fake_verify(root, lens, prompt, agent, model, timeout, *, effort=None):
+        calls.append((model, effort))
+        return lcheck.Result(lens.path, "pass", "ok", agent=agent, model=model, effort=effort, duration_s=1.0)
+
+    monkeypatch.setattr(cli, "verify", fake_verify)
+    monkeypatch.setenv("LENS_MODEL", "claude-opus-5-6")
+    monkeypatch.setenv("LENS_EFFORT", "medium")
+    assert cli.main(["-C", str(repo), "check", "--agent", "claude", "--offline", "--summary", os.devnull]) == 0
+    assert calls == [("claude-opus-5-6", "medium")]
+    # Same effort -> cache hit
+    assert cli.main(["-C", str(repo), "check", "--agent", "claude", "--offline", "--summary", os.devnull]) == 0
+    assert len(calls) == 1
+    # Different effort -> cache miss
+    assert cli.main(["-C", str(repo), "check", "--agent", "claude", "--offline",
+                     "--effort", "high", "--summary", os.devnull]) == 0
+    assert calls[-1] == ("claude-opus-5-6", "high")
+
+    # Witness-judged pass record matches judge_effort and rejects mismatches
+    rec = cli._pass_record(
+        "pkg/api.lens.md", "fp1", "claude", "claude-opus-5-6", "deadbeef0000", 123,
+        effort="medium", origin="ci", verified_by="witness",
+        judge_model="claude-opus-5-6", judge_effort="medium",
+    )
+    assert cli._pass_matches(rec, "fp1", "claude", "claude-opus-5-6", effort="medium",
+                             require_ci=True, judge_model="claude-opus-5-6", judge_effort="medium")
+    assert not cli._pass_matches(rec, "fp1", "claude", "claude-opus-5-6", effort="medium",
+                                 require_ci=True, judge_model="claude-opus-5-6", judge_effort="high")
+    assert not cli._pass_matches(rec, "fp1", "claude", "claude-opus-5-6", effort="medium",
+                                 require_ci=True, judge_model="claude-opus-5-6", judge_effort=None)
