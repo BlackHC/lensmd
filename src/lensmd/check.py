@@ -115,8 +115,9 @@ the code is the source of truth for behaviour, the lens is the source of truth
 for intent. Your job is to find disagreements between them so a human can
 resolve each one deliberately.
 
-You are running READ-ONLY. Do not modify files. Use your tools to read and
-search the in-scope files; the relevant diff is included below.
+You are running READ-ONLY. Do not modify files, and do not read inside `.git/`.
+Use your tools to read and search the in-scope files; the relevant diff is
+included below.
 
 ## The lens
 
@@ -245,7 +246,7 @@ def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
 
     if cache:
         text, source = cache
-        st = staleness(root, text, [lens.path, *scoped])
+        st = staleness(root, text, lens)
         cache_block = (f"\n{describe_staleness(st)}\n\n"
                        f"<cache source=\"{source}\" computed-at-commit=\"{st['commit'] or 'unknown'}\" "
                        f"freshness=\"{st['status']}\">\n"
@@ -375,9 +376,28 @@ def run_codex(root: Path, prompt: str, model: str | None, timeout: int) -> tuple
     return extract_json(out), raw
 
 
+class AgentError(Exception):
+    """Structured failure reported by an agent backend (preserves raw output)."""
+
+    def __init__(self, message: str, raw: str = ""):
+        super().__init__(message)
+        self.raw = raw
+
+
 # Session-only settings override for Antigravity CLI (`agy --settings <file>`).
 # Deny rules take strict precedence over Ask/Allow in every mode. Workspace
-# file reads remain allowed by default; writes, shell, MCP and web are denied.
+# file reads remain allowed by default; writes, shell, MCP, web and .git reads
+# are denied (`.git` otherwise falls into agy's implicit ask bucket, which in
+# headless mode aborts the turn with an empty response).
+AGY_BASE_DENY = [
+    "write_file(*)",
+    "command(*)",
+    "mcp(*)",
+    "read_url(*)",
+    "execute_url(*)",
+    "read_file(.git)",
+]
+
 AGY_SETTINGS = {
     "agentMode": "",
     "toolPermission": "request-review",
@@ -385,19 +405,45 @@ AGY_SETTINGS = {
     "permissions": {
         "allow": [],
         "ask": [],
-        "deny": [
-            "write_file(*)",
-            "command(*)",
-            "mcp(*)",
-            "read_url(*)",
-            "execute_url(*)",
-        ],
+        "deny": list(AGY_BASE_DENY),
     },
 }
 
 
-def _parse_agy_stream(stdout: str) -> dict | None:
-    """Extract the verdict object from `agy --output-format stream-json` (or `json`)."""
+def _agy_settings(root: Path) -> dict:
+    """Build per-repo `agy --settings` with relative and absolute `.git` denies."""
+    deny = list(AGY_BASE_DENY)
+    git_entry = root / ".git"
+    extra_paths = [git_entry.resolve()]
+    if git_entry.is_file():
+        # Linked worktree or submodule pointer: `gitdir: <path>`
+        try:
+            first_line = git_entry.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+        except (OSError, IndexError):
+            first_line = ""
+        if first_line.startswith("gitdir:"):
+            target = first_line.split(":", 1)[1].strip()
+            if target:
+                gd = Path(target)
+                if not gd.is_absolute():
+                    gd = (root / gd).resolve()
+                else:
+                    gd = gd.resolve()
+                extra_paths.append(gd)
+    for p in extra_paths:
+        rule = f"read_file({p.as_posix()})"
+        if rule not in deny:
+            deny.append(rule)
+    return {
+        "agentMode": AGY_SETTINGS["agentMode"],
+        "toolPermission": AGY_SETTINGS["toolPermission"],
+        "allowNonWorkspaceAccess": AGY_SETTINGS["allowNonWorkspaceAccess"],
+        "permissions": {"allow": [], "ask": [], "deny": deny},
+    }
+
+
+def _extract_agy_result(stdout: str) -> dict | None:
+    """Return the terminal result payload from `agy` stream-json or json output."""
     result_payload: dict | None = None
     for line in stdout.splitlines():
         line = line.strip()
@@ -413,6 +459,24 @@ def _parse_agy_stream(stdout: str) -> dict | None:
             result_payload = ev["result"]
         elif "status" in ev and ("structured_output" in ev or "response" in ev or "error" in ev):
             result_payload = ev
+    return result_payload
+
+
+def _format_denied_actions(denied: list) -> str:
+    parts = []
+    for item in denied:
+        if isinstance(item, dict):
+            action = item.get("action") or item.get("tool") or "tool"
+            target = item.get("target") or item.get("path") or ""
+            parts.append(f"{action}({target})" if target else str(action))
+        else:
+            parts.append(str(item))
+    return ", ".join(parts)
+
+
+def _parse_agy_stream(stdout: str) -> dict | None:
+    """Extract the verdict object from `agy --output-format stream-json` (or `json`)."""
+    result_payload = _extract_agy_result(stdout)
     if result_payload is None:
         return extract_json(stdout)
     if result_payload.get("status") not in (None, "SUCCESS"):
@@ -429,7 +493,7 @@ def run_agy(root: Path, prompt: str, model: str | None, timeout: int) -> tuple[d
         schema = Path(tmp, "schema.json")
         schema.write_text(json.dumps(VERDICT_SCHEMA))
         settings = Path(tmp, "settings.json")
-        settings.write_text(json.dumps(AGY_SETTINGS))
+        settings.write_text(json.dumps(_agy_settings(root)))
         cmd = [
             "agy",
             "--input-format", "stream-json",
@@ -443,7 +507,25 @@ def run_agy(root: Path, prompt: str, model: str | None, timeout: int) -> tuple[d
         proc = subprocess.run(cmd, cwd=root, input=payload, capture_output=True,
                               text=True, timeout=timeout)
     raw = proc.stdout + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
-    return _parse_agy_stream(proc.stdout), raw
+    obj = _parse_agy_stream(proc.stdout)
+    if obj is not None:
+        return obj, raw
+    result_payload = _extract_agy_result(proc.stdout)
+    if result_payload is not None:
+        status = result_payload.get("status")
+        err = result_payload.get("error") or ""
+        if status not in (None, "SUCCESS"):
+            msg = f"agy returned status={status}" + (f": {err}" if err else "")
+            raise AgentError(msg, raw=raw)
+        denied = result_payload.get("denied_actions")
+        if isinstance(denied, list) and denied:
+            raise AgentError(
+                f"agy produced no output after headless permission denial: {_format_denied_actions(denied)}",
+                raw=raw,
+            )
+        if err:
+            raise AgentError(f"agy error: {err}", raw=raw)
+    return None, raw
 
 
 def run_command(command: str):
@@ -484,6 +566,8 @@ def verify(root: Path, lens: Lens, prompt: str, agent: str, model: str | None,
         obj, raw = get_backend(agent)(root, prompt, model, timeout)
     except subprocess.TimeoutExpired:
         return Result(lens.path, "error", f"agent timed out after {timeout}s")
+    except AgentError as e:
+        return Result(lens.path, "error", str(e), raw=e.raw)
     except (OSError, ValueError) as e:
         return Result(lens.path, "error", str(e))
     return to_result(lens, obj, raw)

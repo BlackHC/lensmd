@@ -422,7 +422,7 @@ def cmd_cache(ctx: Ctx, args) -> int:
                 hit = ctx.cache_for(l)
                 print(f"# {l.path}: " + (f"from {hit[1]}" if hit else "no cache"))
                 if hit:
-                    st = lcache.staleness(root, hit[0], [l.path, *l.scope_files(ctx.files)])
+                    st = lcache.staleness(root, hit[0], l)
                     print(f"# {lcache.describe_staleness(st)}")
                     print(hit[0])
         elif c == "pull":

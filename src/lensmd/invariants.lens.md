@@ -47,10 +47,12 @@ lensmd is the thing that enforces lenses, so it gets one too.
   checked-out repo's project/local settings (hooks, plugins) or MCP servers,
   since that code may come from an untrusted PR; the Codex backend runs
   in the `read-only` sandbox; the Antigravity (`agy`) backend passes session
-  `--settings` that deny `write_file(*)`, `command(*)`, `mcp(*)`, `read_url(*)`
-  and `execute_url(*)` and disable non-workspace access (note: `agy` has no CLI
-  flag to suppress workspace hooks in already-trusted repos). The generic `cmd:`
-  backend is the caller's responsibility and is documented as unsandboxed.
+  `--settings` that deny `write_file(*)`, `command(*)`, `mcp(*)`, `read_url(*)`,
+  `execute_url(*)`, and `read_file` on `.git` (both relative and resolved
+  absolute git directory paths) and disable non-workspace access (note: `agy`
+  has no CLI flag to suppress workspace hooks in already-trusted repos). The
+  generic `cmd:` backend is the caller's responsibility and is documented as
+  unsandboxed.
 - `lensmd check` writes into the working tree only the files named by
   `--report`/`--summary`. Its pass cache lives in the git directory. `lensmd new`
   and `lensmd copilot` are the only other commands that write working-tree
@@ -65,8 +67,9 @@ lensmd is the thing that enforces lenses, so it gets one too.
   writes under `refs/lensmd/local/`.
 - Reads fall back per file: the branch's cache, then the base branch's. Within
   a branch, local writes are preferred over fetched ones unless the fetched copy
-  is provably newer (computed at a descendant commit, per its banner). Pushes
-  never replace a provably newer server copy.
+  is provably newer (computed at a descendant commit, per its banner).
+  `cache push` never replaces a provably newer server copy; `cache merge` always
+  lets the merged PR branch win.
 - Caches are keyed by the remote branch name (the upstream of the local
   branch), except that a branch tracking the base branch under a different
   local name is keyed by its local name, so unmerged work is never written to

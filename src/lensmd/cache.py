@@ -146,11 +146,14 @@ def _prefer(root: Path, first: tuple[str, str] | None, second: tuple[str, str] |
     return first or second
 
 
-def staleness(root: Path, text: str | None, paths: list[str]) -> dict:
+def staleness(root: Path, text: str | None, scope) -> dict:
     """How does a cache relate to the code being checked (HEAD + working tree)?
 
+    ``scope`` may be a ``Lens`` (matched by ``path`` or ``covers()``) or an
+    iterable of repo-relative paths.
     status: current | behind | diverged | unknown-commit | no-commit
-    changed: which of ``paths`` differ between the cache's commit and now.
+    changed: in-scope paths (and the lens) that differ between the cache's
+    commit and now, including deletions, renames and untracked files.
     """
     commit = banner_commit(text)
     if not commit:
@@ -159,8 +162,13 @@ def staleness(root: Path, text: str | None, paths: list[str]) -> dict:
     if not full:
         return {"commit": commit, "status": "unknown-commit", "behind": None, "changed": None}
     head = git.run(root, "rev-parse", "HEAD").strip()
-    changed = [p for p in git.run(root, "diff", "--name-only", full, "--", *paths).splitlines()
-               if p] if paths else []
+    if callable(getattr(scope, "covers", None)):
+        def match(p: str) -> bool:
+            return p == scope.path or scope.covers(p)
+    else:
+        wanted = set(scope)
+        match = wanted.__contains__
+    changed = sorted({p for ch in git.changes(root, full, None) for p in ch.paths if match(p)})
     if full == head:
         status, behind = "current", 0
     elif git.run_ok(root, "merge-base", "--is-ancestor", full, head):
@@ -228,18 +236,24 @@ def write_local(root: Path, branch: str, files: dict[str, str]) -> str:
 # --------------------------------------------------------------------------- #
 
 
-NONINTERACTIVE = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never",
-                  "GIT_SSH_COMMAND": "ssh -o BatchMode=yes"}
+NONINTERACTIVE = {
+    "GIT_TERMINAL_PROMPT": "0",
+    "GCM_INTERACTIVE": "never",
+    "GIT_ASKPASS": "",
+    "SSH_ASKPASS_REQUIRE": "never",
+    "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
+}
 
 
 def fetch(root: Path, remote: str = "origin", timeout: float | None = 60) -> None:
     """Refresh refs/lensmd/origin/* from the server. Never touches local writes,
     never prompts for credentials, and gives up after ``timeout`` seconds."""
     env = {**os.environ, **NONINTERACTIVE}
-    if "GIT_SSH_COMMAND" in os.environ:  # respect a user's own ssh command
-        env["GIT_SSH_COMMAND"] = os.environ["GIT_SSH_COMMAND"]
+    if "GIT_SSH_COMMAND" in os.environ:  # respect a user's own ssh command, still non-interactive
+        user_ssh = os.environ["GIT_SSH_COMMAND"]
+        env["GIT_SSH_COMMAND"] = user_ssh if "BatchMode=yes" in user_ssh else f"{user_ssh} -o BatchMode=yes"
     try:
-        git.run(root, "fetch", "-q", "--prune", "--no-tags", remote, FETCH_REFSPEC,
+        git.run(root, "-c", "core.askPass=", "fetch", "-q", "--prune", "--no-tags", remote, FETCH_REFSPEC,
                 env=env, timeout=timeout)
     except subprocess.TimeoutExpired as e:
         raise CacheError(f"fetching lens caches from {remote!r} timed out after {timeout}s") from e
