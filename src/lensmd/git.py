@@ -12,7 +12,7 @@ class GitError(Exception):
 
 
 def run(root: Path, *args: str, check: bool = True, input: str | None = None,
-        env: dict | None = None, timeout: float | None = None) -> str:
+        env: dict[str, str] | None = None, timeout: float | None = None) -> str:
     proc = subprocess.run(
         ["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8",
         input=input, env=env, timeout=timeout,

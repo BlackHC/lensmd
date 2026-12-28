@@ -373,22 +373,22 @@ def test_staleness_tells_the_agent_what_changed(repo):
     c0 = git.run(repo, "rev-parse", "HEAD").strip()
     paths = ["pkg/api.lens.md", "pkg/api.py", "pkg/handlers/h.py"]
     st = lcache.staleness(repo, banner(c0, "x"), paths)
-    assert st["status"] == "current" and st["changed"] == []
+    assert st.status == "current" and st.changed == ()
     (repo / "pkg/api.py").write_text("x = 2\n")
     sh(repo, "git", "commit", "-qam", "c1")
     (repo / "pkg/handlers/h.py").write_text("y = 3\n")  # uncommitted counts too
     st = lcache.staleness(repo, banner(c0, "x"), paths)
-    assert st["status"] == "behind" and st["behind"] == 1
-    assert st["changed"] == ["pkg/api.py", "pkg/handlers/h.py"]
+    assert st.status == "behind" and st.behind == 1
+    assert st.changed == ("pkg/api.py", "pkg/handlers/h.py")
     assert "1 commit(s) behind HEAD" in lcache.describe_staleness(st)
-    assert lcache.staleness(repo, banner("f" * 40, "x"), paths)["status"] == "unknown-commit"
-    assert lcache.staleness(repo, "no banner", paths)["status"] == "no-commit"
+    assert lcache.staleness(repo, banner("f" * 40, "x"), paths).status == "unknown-commit"
+    assert lcache.staleness(repo, "no banner", paths).status == "no-commit"
     sh(repo, "git", "switch", "-q", "-c", "side", c0)
     (repo / "other/o.py").write_text("side\n")
     sh(repo, "git", "commit", "-qam", "side")
     side = git.run(repo, "rev-parse", "HEAD").strip()
     sh(repo, "git", "switch", "-q", "main")
-    assert lcache.staleness(repo, banner(side, "x"), paths)["status"] == "diverged"
+    assert lcache.staleness(repo, banner(side, "x"), paths).status == "diverged"
     # the prompt carries the staleness sentence
     lens = parse_lens("pkg/api.lens.md", (repo / "pkg/api.lens.md").read_text())
     p = build_prompt(repo, None, lens, git.list_files(repo), None, None, (banner(c0, "x"), "r"))
@@ -413,8 +413,8 @@ def test_staleness_catches_deleted_renamed_and_untracked_files(repo):
 
     lens = parse_lens("pkg/api.lens.md", (repo / "pkg/api.lens.md").read_text())
     st = lcache.staleness(repo, banner(c0, "x"), lens)
-    assert st["status"] == "behind" and st["behind"] == 1
-    assert st["changed"] == ["pkg/brand_new.py", "pkg/gone.py", "pkg/moved.py"]
+    assert st.status == "behind" and st.behind == 1
+    assert st.changed == ("pkg/brand_new.py", "pkg/gone.py", "pkg/moved.py")
     p = build_prompt(repo, None, lens, git.list_files(repo), None, None, (banner(c0, "x"), "r"))
     for path in ("pkg/brand_new.py", "pkg/gone.py", "pkg/moved.py"):
         assert f"`{path}`" in p
@@ -557,7 +557,7 @@ def test_agy_settings_denies_worktree_gitdir(tmp_path):
     wt.mkdir()
     (wt / ".git").write_text("gitdir: ../main.git/worktrees/wt\n")
 
-    deny = lcheck._agy_settings(wt)["permissions"]["deny"]
+    deny = lcheck._agy_settings(wt).permissions.deny
     assert "read_file(.git)" in deny
     assert f"read_file({(wt / '.git').resolve().as_posix()})" in deny
     assert f"read_file({real_git.resolve().as_posix()})" in deny
@@ -907,16 +907,16 @@ def test_usage_extraction_formatting_and_to_result_cache_path(tmp_path, monkeypa
         "structured_output": {"verdict": "pass", "summary": "ok", "findings": [], "cache": ""},
     })
     cu = lcheck.extract_usage("claude", claude_stdout + "\n[stderr]\nwarn")
-    assert cu == {
-        "input_tokens": 1200,
-        "cached_input_tokens": 25000,
-        "cache_creation_tokens": 5000,
-        "output_tokens": 450,
-        "turns": 6,
-        "cost_usd": 0.0421,
-    }
+    assert cu == lcheck.Usage(
+        input_tokens=1200,
+        cached_input_tokens=25000,
+        cache_creation_tokens=5000,
+        output_tokens=450,
+        turns=6,
+        cost_usd=0.0421,
+    )
     assert lcheck.format_usage(cu) == "6 turns, 1.2k in (25.0k cached, 5.0k cache-write), 450 out, $0.04"
-    assert lcheck.format_usage({"input_tokens": 2, "cache_creation_tokens": 4345, "output_tokens": 100}) == (
+    assert lcheck.format_usage(lcheck.Usage(input_tokens=2, cache_creation_tokens=4345, output_tokens=100)) == (
         "2 in (4.3k cache-write), 100 out"
     )
 
@@ -945,10 +945,10 @@ def test_usage_extraction_formatting_and_to_result_cache_path(tmp_path, monkeypa
     r_err = lcheck.verify(tmp_path, LENS, "prompt", "agy", "gemini-4-hydrogen", 60)
     assert r_err.verdict == "error"
     assert r_err.agent == "agy" and r_err.model == "gemini-4-hydrogen"
-    assert r_err.usage["input_tokens"] == 71549
-    assert r_err.usage["cached_input_tokens"] == 33743
-    assert r_err.usage["thinking_tokens"] == 791
-    assert r_err.usage["turns"] == 23
+    assert r_err.usage.input_tokens == 71549
+    assert r_err.usage.cached_input_tokens == 33743
+    assert r_err.usage.thinking_tokens == 791
+    assert r_err.usage.turns == 23
     assert lcheck.format_usage(r_err.usage) == "23 turns, 71.5k in (33.7k cached), 1.6k out (791 think)"
 
     # sum_usage aggregates across results
@@ -956,12 +956,12 @@ def test_usage_extraction_formatting_and_to_result_cache_path(tmp_path, monkeypa
         lcheck.Result("a.lens.md", "pass", "ok", usage=cu),
         r_err,
     ])
-    assert tot["turns"] == 29
-    assert tot["input_tokens"] == 72749
-    assert tot["cached_input_tokens"] == 58743
-    assert tot["cache_creation_tokens"] == 5000
-    assert tot["output_tokens"] == 2074
-    assert tot["cost_usd"] == 0.0421
+    assert tot.turns == 29
+    assert tot.input_tokens == 72749
+    assert tot.cached_input_tokens == 58743
+    assert tot.cache_creation_tokens == 5000
+    assert tot.output_tokens == 2074
+    assert tot.cost_usd == 0.0421
 
 
 # --------------------------------------------------------------------------- #
@@ -977,63 +977,69 @@ def test_hydrate_witness_rehydrates_real_files_and_rejects_escapes(repo):
     files = git.list_files(repo)
 
     def make_w(cites, target=lens):
-        return {
-            "lens": target.path,
-            "verdict": "pass",
-            "evidence": [{"claim": "x is positive", "citations": cites, "reasoning": "line 1 sets x=1"}],
-        }
+        return lcache.WitnessRecord(
+            lens=target.path,
+            fingerprint="0" * 64,
+            verdict="pass",
+            agent="claude",
+            evidence=(lcache.EvidenceItem(
+                claim="x is positive",
+                citations=tuple(cites),
+                reasoning="line 1 sets x=1",
+            ),),
+        )
 
     # Valid citation re-reads real repo content, clamps end_line, and deduplicates ranges
     res = lcheck.hydrate_witness(repo, lens, files, make_w([
-        {"file": "pkg/api.py", "start_line": 1, "end_line": 99},
-        {"file": "pkg/api.py", "start_line": 1, "end_line": 3},
+        lcache.Citation("pkg/api.py", 1, 99),
+        lcache.Citation("pkg/api.py", 1, 3),
     ]))
     assert res is not None
-    excerpts, ev = res
-    assert "### `pkg/api.py:1-3`" in excerpts
-    assert "L1: x = 1\nL2: y = 2\nL3: z = 3" in excerpts
-    assert excerpts.count("### `pkg/api.py:1-3`") == 1
-    assert ev[0]["citations"][0]["end_line"] == 3
+    assert "### `pkg/api.py:1-3`" in res.excerpts
+    assert "L1: x = 1\nL2: y = 2\nL3: z = 3" in res.excerpts
+    assert res.excerpts.count("### `pkg/api.py:1-3`") == 1
+    assert res.evidence[0].citations[0].end_line == 3
 
     # Out-of-scope file, lens file itself, gitignored file, empty citations, path traversal, out-of-bounds, bool rejected
     for bad in [
         [],
-        [{"file": "other/o.py", "start_line": 1, "end_line": 1}],
-        [{"file": "pkg/api.lens.md", "start_line": 1, "end_line": 1}],
-        [{"file": "pkg/secret.py", "start_line": 1, "end_line": 1}],
-        [{"file": "../pkg/api.py", "start_line": 1, "end_line": 1}],
-        [{"file": "pkg/api.py", "start_line": 50, "end_line": 55}],
-        [{"file": "pkg/api.py", "start_line": 3, "end_line": 1}],
-        [{"file": "pkg/api.py", "start_line": True, "end_line": 2}],
+        [lcache.Citation("other/o.py", 1, 1)],
+        [lcache.Citation("pkg/api.lens.md", 1, 1)],
+        [lcache.Citation("pkg/secret.py", 1, 1)],
+        [lcache.Citation("../pkg/api.py", 1, 1)],
+        [lcache.Citation("pkg/api.py", 50, 55)],
+        [lcache.Citation("pkg/api.py", 3, 1)],
+        [lcache.Citation("pkg/api.py", True, 2)],
     ]:
         assert lcheck.hydrate_witness(repo, lens, files, make_w(bad)) is None
 
     # Root recursive lens still cannot hydrate .git/config (not in git.list_files())
     root_lens = parse_lens("root.lens.md", "---\nscope: ['**']\n---\n# Root\n- claim\n")
     assert lcheck.hydrate_witness(repo, root_lens, files, make_w(
-        [{"file": ".git/config", "start_line": 1, "end_line": 1}], target=root_lens,
+        [lcache.Citation(".git/config", 1, 1)], target=root_lens,
     )) is None
 
     # Symlink escaping the lens folder is rejected even when listed in files
     (repo / "pkg/escape.py").symlink_to(repo / "other/o.py")
     assert lcheck.hydrate_witness(repo, lens, git.list_files(repo), make_w([
-        {"file": "pkg/escape.py", "start_line": 1, "end_line": 1},
+        lcache.Citation("pkg/escape.py", 1, 1),
     ])) is None
 
     # In-folder symlinks to a gitignored file or .git/config are also rejected
     (repo / "pkg/link_secret.py").symlink_to(repo / "pkg/secret.py")
     assert lcheck.hydrate_witness(repo, lens, git.list_files(repo), make_w([
-        {"file": "pkg/link_secret.py", "start_line": 1, "end_line": 1},
+        lcache.Citation("pkg/link_secret.py", 1, 1),
     ])) is None
     (repo / "link_gitcfg.py").symlink_to(repo / ".git/config")
     assert lcheck.hydrate_witness(repo, root_lens, git.list_files(repo), make_w(
-        [{"file": "link_gitcfg.py", "start_line": 1, "end_line": 1}], target=root_lens,
+        [lcache.Citation("link_gitcfg.py", 1, 1)], target=root_lens,
     )) is None
 
     # Wrong lens / non-pass verdict / empty evidence rejected
-    assert lcheck.hydrate_witness(repo, lens, files, {"lens": "other.lens.md", "verdict": "pass", "evidence": ev}) is None
-    assert lcheck.hydrate_witness(repo, lens, files, {"lens": "pkg/api.lens.md", "verdict": "fail", "evidence": ev}) is None
-    assert lcheck.hydrate_witness(repo, lens, files, {"lens": "pkg/api.lens.md", "verdict": "pass", "evidence": []}) is None
+    ev = res.evidence
+    assert lcheck.hydrate_witness(repo, lens, files, lcache.WitnessRecord("other.lens.md", "0" * 64, "pass", "claude", evidence=ev)) is None
+    assert lcheck.hydrate_witness(repo, lens, files, lcache.WitnessRecord("pkg/api.lens.md", "0" * 64, "fail", "claude", evidence=ev)) is None
+    assert lcheck.hydrate_witness(repo, lens, files, lcache.WitnessRecord("pkg/api.lens.md", "0" * 64, "pass", "claude", evidence=())) is None
 
 
 def test_tool_free_backends_and_witness_result_fail_closed(tmp_path, monkeypatch):
@@ -1104,11 +1110,11 @@ def test_witness_verification_end_to_end_escalation_and_lifecycle(remote_pair, t
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.delenv("LENS_MODEL", raising=False)
     monkeypatch.delenv("LENS_JUDGE_MODEL", raising=False)
-    evidence = [{
-        "claim": "x is positive",
-        "citations": [{"file": "pkg/api.py", "start_line": 1, "end_line": 1}],
-        "reasoning": "x is assigned 123 which is positive",
-    }]
+    evidence = [lcache.EvidenceItem(
+        claim="x is positive",
+        citations=(lcache.Citation("pkg/api.py", 1, 1),),
+        reasoning="x is assigned 123 which is positive",
+    )]
 
     def fake_local_verify(root, lens, prompt, agent, model, timeout):
         return lcheck.Result(
@@ -1139,7 +1145,8 @@ def test_witness_verification_end_to_end_escalation_and_lifecycle(remote_pair, t
         full_calls.append(lens.path)
         return lcheck.Result(
             lens.path, "pass", "full ok", cache="api map", agent=agent, model=model,
-            evidence=evidence, duration_s=30.0, usage={"turns": 8, "input_tokens": 5000, "output_tokens": 800},
+            evidence=evidence, duration_s=30.0,
+            usage=lcheck.Usage(turns=8, input_tokens=5000, output_tokens=800),
         )
 
     judge_verdict = {"verdict": "pass", "summary": "witness valid", "findings": []}
@@ -1150,7 +1157,7 @@ def test_witness_verification_end_to_end_escalation_and_lifecycle(remote_pair, t
             lens.path, judge_verdict["verdict"], judge_verdict["summary"],
             list(judge_verdict["findings"]),
             agent=agent, model=model, verified_by="witness", duration_s=1.5,
-            usage={"turns": 1, "input_tokens": 900, "output_tokens": 80, "cost_usd": 0.01},
+            usage=lcheck.Usage(turns=1, input_tokens=900, output_tokens=80, cost_usd=0.01),
         )
 
     monkeypatch.setattr(cli, "verify", fake_full_verify)
@@ -1213,8 +1220,10 @@ def test_witness_verification_end_to_end_escalation_and_lifecycle(remote_pair, t
     full_calls.clear()
     judge_verdict.update({
         "verdict": "fail", "summary": "violated",
-        "findings": [{"severity": "error", "kind": "drift", "claim": "x", "file": "pkg/api.py",
-                      "line": 1, "explanation": "bad", "suggestion": "fix"}],
+        "findings": [lcheck.Finding(
+            severity="error", kind="drift", claim="x", file="pkg/api.py",
+            line=1, explanation="bad", suggestion="fix",
+        )],
     })
     assert cli.main([
         "-C", str(other), "check", "--agent", "claude", "--verify-witness",
@@ -1286,14 +1295,66 @@ def test_effort_flags_and_pass_cache_invalidation(remote_pair, tmp_path, monkeyp
     assert calls[-1] == ("claude-opus-5-6", "high")
 
     # Witness-judged pass record matches judge_effort and rejects mismatches
-    rec = cli._pass_record(
-        "pkg/api.lens.md", "fp1", "claude", "claude-opus-5-6", "deadbeef0000", 123,
-        effort="medium", origin="ci", verified_by="witness",
+    rec = lcache.PassRecord(
+        lens="pkg/api.lens.md", fingerprint="fp1", verdict="pass", agent="claude",
+        model="claude-opus-5-6", effort="medium", origin="ci", checked_at=123,
+        commit="deadbeef0000", verified_by="witness",
         judge_model="claude-opus-5-6", judge_effort="medium",
     )
-    assert cli._pass_matches(rec, "fp1", "claude", "claude-opus-5-6", effort="medium",
-                             require_ci=True, judge_model="claude-opus-5-6", judge_effort="medium")
-    assert not cli._pass_matches(rec, "fp1", "claude", "claude-opus-5-6", effort="medium",
-                                 require_ci=True, judge_model="claude-opus-5-6", judge_effort="high")
-    assert not cli._pass_matches(rec, "fp1", "claude", "claude-opus-5-6", effort="medium",
-                                 require_ci=True, judge_model="claude-opus-5-6", judge_effort=None)
+    assert rec.matches("fp1", "claude", "claude-opus-5-6", effort="medium",
+                       require_ci=True, judge_model="claude-opus-5-6", judge_effort="medium")
+    assert not rec.matches("fp1", "claude", "claude-opus-5-6", effort="medium",
+                           require_ci=True, judge_model="claude-opus-5-6", judge_effort="high")
+    assert not rec.matches("fp1", "claude", "claude-opus-5-6", effort="medium",
+                           require_ci=True, judge_model="claude-opus-5-6", judge_effort=None)
+
+
+def test_dataclass_round_trips_and_immutability():
+    cite = lcache.Citation("pkg/api.py", 1, 5)
+    ev = lcache.EvidenceItem("claim", (cite,), "because")
+    w = lcache.WitnessRecord(
+        lens="pkg/api.lens.md", fingerprint="a" * 64, verdict="pass",
+        agent="claude", model="claude-opus-5-6", summary="ok",
+        evidence=(ev,), checked_at=100, commit="abcdef1234567890",
+    )
+    w_rt = lcache.WitnessRecord.from_json(w.to_json())
+    assert w_rt == lcache.WitnessRecord(
+        lens="pkg/api.lens.md", fingerprint="a" * 64, verdict="pass",
+        agent="claude", model="claude-opus-5-6", summary="ok",
+        evidence=(ev,), checked_at=100, commit="abcdef123456",
+    )
+    assert lcache.WitnessRecord.from_json({"lens": "x"}) is None
+
+    p = lcache.PassRecord(
+        lens="pkg/api.lens.md", fingerprint="a" * 64, verdict="pass",
+        agent="claude", model="claude-opus-5-6", effort="medium",
+        origin="ci", checked_at=100, commit="abcdef1234567890",
+        verified_by="witness", judge_model="claude-opus-5-6", judge_effort="medium",
+    )
+    assert lcache.PassRecord.from_json(p.to_json()) == lcache.PassRecord(
+        lens="pkg/api.lens.md", fingerprint="a" * 64, verdict="pass",
+        agent="claude", model="claude-opus-5-6", effort="medium",
+        origin="ci", checked_at=100, commit="abcdef123456",
+        verified_by="witness", judge_model="claude-opus-5-6", judge_effort="medium",
+    )
+    assert lcache.PassRecord.from_json({"verdict": "pass"}) is None
+
+    f = lcheck.Finding("warning", "lens-ambiguous", "c", "pkg/api.py", 3, "exp", "sug")
+    assert lcheck.Finding.from_json(f.to_json()) == f
+    assert lcheck.Finding.from_json({"line": True}) is None
+
+    u = lcheck.Usage(turns=2, input_tokens=10, cost_usd=0.05)
+    assert bool(u) is True and bool(lcheck.Usage()) is False
+    assert u.to_json() == {"turns": 2, "input_tokens": 10, "cost_usd": 0.05}
+
+    r = lcheck.Result("pkg/api.lens.md", "pass", "ok", findings=[f], evidence=[ev], usage=u)
+    rj = r.to_json()
+    assert rj["findings"] == [f.to_json()]
+    assert rj["evidence"] == [ev.to_json()]
+    assert rj["usage"] == u.to_json()
+    assert "raw" not in rj
+
+    for frozen in (cite, ev, w, p, f, u, lcache.Staleness(None, "no-commit"), lcheck.AGY_SETTINGS):
+        with pytest.raises(AttributeError):
+            setattr(frozen, next(iter(frozen.__dataclass_fields__)), "mutated")
+
