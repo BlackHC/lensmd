@@ -13,7 +13,7 @@ is the source of truth for *intent*. When they disagree, a human decides which
 one is wrong. Never paper over it.
 
 Spec: `docs/spec.md`. CLI: `lensmd --help` (`lens` is an alias). Inside this
-repo use `uv run lensmd`; elsewhere use `uvx lensmd` (from PyPI once published)
+repo use `uv run lensmd`; elsewhere use `uvx lensmd` (from PyPI)
 or `uvx --from git+https://github.com/BlackHC/lensmd lensmd`.
 
 ## Before you edit code

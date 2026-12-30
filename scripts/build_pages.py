@@ -653,7 +653,7 @@ def build_html(source_path: Path, repo_root: Path) -> str:
     </article>
 
     <aside class="footer-card" aria-label="Repository links">
-      <p><strong>{REPO_NAME}</strong> is a small, zero-dependency Python CLI prototype for checking <code>*.lens.md</code> files locally and in CI.</p>
+      <p><strong>{REPO_NAME}</strong> is a small, zero-dependency Python CLI for checking <code>*.lens.md</code> files locally and in CI.</p>
       {render_chips_html("footer")}
     </aside>
 

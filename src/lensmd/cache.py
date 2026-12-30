@@ -24,14 +24,22 @@ from pathlib import Path
 from typing import Any
 
 from . import git
+from .core import (CACHE_SUFFIX, JSON_BAD, META_DIR, NAME_PATTERN, PASS_SUFFIX, WITNESS_SUFFIX,
+                   int_or, opt_str, str_or)
 
 REMOTE_NS = "refs/lensmd/cache/"
 ORIGIN_NS = "refs/lensmd/origin/"
 LOCAL_NS = "refs/lensmd/local/"
 FETCH_REFSPEC = f"+{REMOTE_NS}*:{ORIGIN_NS}*"
-CACHE_PATH_RE = re.compile(r"^(?:[^/]+/)*\.lenses/[a-z0-9][a-z0-9._-]*\.cache\.md$")
-PASS_PATH_RE = re.compile(r"^(?:[^/]+/)*\.lenses/[a-z0-9][a-z0-9._-]*\.pass\.json$")
-WITNESS_PATH_RE = re.compile(r"^(?:[^/]+/)*\.lenses/[a-z0-9][a-z0-9._-]*\.witness\.json$")
+
+
+def _meta_path_re(suffix: str) -> re.Pattern[str]:
+    return re.compile(rf"^(?:[^/]+/)*{re.escape(META_DIR)}/{NAME_PATTERN}{re.escape(suffix)}$")
+
+
+CACHE_PATH_RE = _meta_path_re(CACHE_SUFFIX)
+PASS_PATH_RE = _meta_path_re(PASS_SUFFIX)
+WITNESS_PATH_RE = _meta_path_re(WITNESS_SUFFIX)
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 # Inside a snapshot every file lives under this prefix. GitHub refuses app tokens
@@ -41,6 +49,10 @@ STORE_PREFIX = "files/"
 
 
 class CacheError(Exception):
+    pass
+
+
+class _RefMovedError(CacheError):
     pass
 
 
@@ -279,39 +291,16 @@ class PassRecord:
     def from_json(cls, data: object) -> PassRecord | None:
         if not isinstance(data, dict):
             return None
-        lens = data.get("lens")
-        fp = data.get("fingerprint")
-        verdict = data.get("verdict")
-        agent = data.get("agent")
+        fp, verdict, agent = data.get("fingerprint"), data.get("verdict"), data.get("agent")
         if not (isinstance(fp, str) and isinstance(verdict, str) and isinstance(agent, str)):
             return None
-        if lens is not None and not isinstance(lens, str):
-            return None
-        model = data.get("model")
-        if model is not None and not isinstance(model, str):
-            return None
-        effort = data.get("effort")
-        if effort is not None and not isinstance(effort, str):
-            return None
-        origin = data.get("origin")
-        if origin is None:
-            origin = "local"
-        elif not isinstance(origin, str):
-            return None
-        checked_at = data.get("checked_at", 0)
-        if not isinstance(checked_at, int) or isinstance(checked_at, bool):
-            checked_at = 0
-        commit = data.get("commit")
-        if not isinstance(commit, str):
-            commit = ""
-        verified_by = data.get("verified_by")
-        if not isinstance(verified_by, str):
-            verified_by = ""
-        judge_model = data.get("judge_model")
-        if judge_model is not None and not isinstance(judge_model, str):
-            return None
-        judge_effort = data.get("judge_effort")
-        if judge_effort is not None and not isinstance(judge_effort, str):
+        lens = opt_str(data, "lens", "")
+        model = opt_str(data, "model")
+        effort = opt_str(data, "effort")
+        origin = opt_str(data, "origin", "local")
+        judge_model = opt_str(data, "judge_model")
+        judge_effort = opt_str(data, "judge_effort")
+        if JSON_BAD in (lens, model, effort, origin, judge_model, judge_effort):
             return None
         return cls(
             lens=lens or "",
@@ -321,9 +310,9 @@ class PassRecord:
             model=model or None,
             effort=effort or None,
             origin=origin,
-            checked_at=checked_at,
-            commit=commit[:12] if commit else "",
-            verified_by=verified_by,
+            checked_at=int_or(data, "checked_at", 0),
+            commit=str_or(data, "commit")[:12],
+            verified_by=str_or(data, "verified_by"),
             judge_model=judge_model or None,
             judge_effort=judge_effort or None,
         )
@@ -348,26 +337,29 @@ class PassRecord:
             rec["judge_effort"] = self.judge_effort or None
         return rec
 
+    def matches_config(self, fp: str, agent: str, model: str | None, *,
+                       effort: str | None = None, require_ci: bool = False,
+                       judge_model: str | None = None, judge_effort: str | None = None) -> bool:
+        if self.fingerprint != fp or self.agent != agent:
+            return False
+        if (self.model or None) != (model or None) or (self.effort or None) != (effort or None):
+            return False
+        if require_ci and self.verified_by == "witness":
+            if (self.judge_model or None) != (judge_model or None):
+                return False
+            if (self.judge_effort or None) != (judge_effort or None):
+                return False
+        return True
+
     def matches(self, fp: str, agent: str, model: str | None, *,
                 effort: str | None = None, require_ci: bool = False,
                 judge_model: str | None = None, judge_effort: str | None = None) -> bool:
-        if self.verdict != "pass" or self.fingerprint != fp:
+        if self.verdict != "pass" or (require_ci and self.origin != "ci"):
             return False
-        if self.agent != agent:
-            return False
-        if (self.model or None) != (model or None):
-            return False
-        if (self.effort or None) != (effort or None):
-            return False
-        if require_ci:
-            if self.origin != "ci":
-                return False
-            if self.verified_by == "witness":
-                if (self.judge_model or None) != (judge_model or None):
-                    return False
-                if (self.judge_effort or None) != (judge_effort or None):
-                    return False
-        return True
+        return self.matches_config(
+            fp, agent, model, effort=effort, require_ci=require_ci,
+            judge_model=judge_model, judge_effort=judge_effort,
+        )
 
 
 @dataclass(frozen=True)
@@ -386,30 +378,16 @@ class WitnessRecord:
     def from_json(cls, data: object) -> WitnessRecord | None:
         if not isinstance(data, dict):
             return None
-        lens = data.get("lens")
-        fp = data.get("fingerprint")
-        verdict = data.get("verdict")
-        agent = data.get("agent")
+        lens, fp = data.get("lens"), data.get("fingerprint")
+        verdict, agent = data.get("verdict"), data.get("agent")
         if not (isinstance(lens, str) and isinstance(fp, str)
                 and isinstance(verdict, str) and isinstance(agent, str)):
             return None
-        model = data.get("model")
-        if model is not None and not isinstance(model, str):
-            return None
-        summary = data.get("summary")
-        if summary is None:
-            summary = ""
-        elif not isinstance(summary, str):
-            return None
+        model = opt_str(data, "model")
+        summary = opt_str(data, "summary", "")
         evidence = sanitize_evidence(data.get("evidence"))
-        if not evidence:
+        if JSON_BAD in (model, summary) or not evidence:
             return None
-        checked_at = data.get("checked_at", 0)
-        if not isinstance(checked_at, int) or isinstance(checked_at, bool):
-            checked_at = 0
-        commit = data.get("commit")
-        if not isinstance(commit, str):
-            commit = ""
         return cls(
             lens=lens,
             fingerprint=fp,
@@ -418,8 +396,8 @@ class WitnessRecord:
             model=model or None,
             summary=summary,
             evidence=tuple(evidence),
-            checked_at=checked_at,
-            commit=commit[:12] if commit else "",
+            checked_at=int_or(data, "checked_at", 0),
+            commit=str_or(data, "commit")[:12],
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -438,8 +416,8 @@ class WitnessRecord:
         return rec
 
 
-def staleness(root: Path, text: str | None, scope) -> Staleness:
-    """How does a cache relate to the code being checked (HEAD + working tree)?
+def staleness(root: Path, text: str | None, scope, *, head: str | None = None) -> Staleness:
+    """How does a cache relate to the code being checked (HEAD + working tree, or ``head``)?
 
     ``scope`` may be a ``Lens`` (matched by ``path`` or ``covers()``) or an
     iterable of repo-relative paths.
@@ -453,19 +431,21 @@ def staleness(root: Path, text: str | None, scope) -> Staleness:
     full = git.run(root, "rev-parse", "-q", "--verify", commit + "^{commit}", check=False).strip()
     if not full:
         return Staleness(commit=commit, status="unknown-commit")
-    head = git.run(root, "rev-parse", "HEAD").strip()
+    target = git.run(root, "rev-parse", head or "HEAD").strip()
     if callable(getattr(scope, "covers", None)):
         def match(p: str) -> bool:
             return p == scope.path or scope.covers(p)
     else:
         wanted = set(scope)
         match = wanted.__contains__
-    changed = tuple(sorted({p for ch in git.changes(root, full, None) for p in ch.paths if match(p)}))
-    if full == head:
+    changed = tuple(sorted({
+        p for ch in git.changes(root, full, head, merge_base=False) for p in ch.paths if match(p)
+    }))
+    if full == target:
         status, behind = "current", 0
-    elif git.run_ok(root, "merge-base", "--is-ancestor", full, head):
+    elif git.run_ok(root, "merge-base", "--is-ancestor", full, target):
         status = "behind"
-        behind = int(git.run(root, "rev-list", "--count", f"{full}..{head}").strip())
+        behind = int(git.run(root, "rev-list", "--count", f"{full}..{target}").strip())
     else:
         status, behind = "diverged", None
     return Staleness(commit=commit, status=status, behind=behind, changed=changed)
@@ -535,31 +515,38 @@ def _lookup_json(root: Path, path: str, branch: str | None, base: str) -> list[t
     return out
 
 
-def lookup_passes(root: Path, path: str, branch: str | None, base: str) -> list[tuple[PassRecord, str]]:
-    """Return parsed pass records for ``path`` across branch and base refs."""
-    out: list[tuple[PassRecord, str]] = []
+def _lookup_records(root: Path, path: str, branch: str | None, base: str, parser) -> list[tuple[Any, str]]:
+    out = []
     for data, ref in _lookup_json(root, path, branch, base):
-        rec = PassRecord.from_json(data)
+        rec = parser(data)
         if rec is not None:
             out.append((rec, ref))
     return out
+
+
+def lookup_passes(root: Path, path: str, branch: str | None, base: str) -> list[tuple[PassRecord, str]]:
+    """Return parsed pass records for ``path`` across branch and base refs."""
+    return _lookup_records(root, path, branch, base, PassRecord.from_json)
 
 
 def lookup_witnesses(root: Path, path: str, branch: str | None, base: str) -> list[tuple[WitnessRecord, str]]:
     """Return parsed witness records for ``path`` across branch and base refs."""
-    out: list[tuple[WitnessRecord, str]] = []
-    for data, ref in _lookup_json(root, path, branch, base):
-        rec = WitnessRecord.from_json(data)
-        if rec is not None:
-            out.append((rec, ref))
-    return out
+    return _lookup_records(root, path, branch, base, WitnessRecord.from_json)
 
 
-def write_local(root: Path, branch: str, files: dict[str, str]) -> str:
+def write_local(root: Path, branch: str, files: dict[str, str], *,
+                remove: set[str] | tuple[str, ...] = ()) -> str | None:
     """Record local (unpushed) cache writes for ``branch``."""
     ref = LOCAL_NS + branch
     old = ref_sha(root, ref)
-    merged = {**snapshot_files(root, old), **files}
+    merged = snapshot_files(root, old)
+    for k in remove:
+        merged.pop(k, None)
+    merged.update(files)
+    if not merged:
+        if old:
+            git.run(root, "update-ref", "-d", ref)
+        return None
     new = make_snapshot(root, merged, f"lensmd local cache for {branch}")
     git.run(root, "update-ref", ref, new, *([old] if old else []))
     return new
@@ -587,17 +574,21 @@ def _noninteractive_env() -> dict[str, str]:
     return env
 
 
+def _git_remote(root: Path, op: str, *args: str, timeout: float | None = 60) -> str:
+    """Run a non-interactive, time-limited remote git command, wrapping errors in CacheError."""
+    try:
+        return git.run(root, "-c", "core.askPass=", *args, env=_noninteractive_env(), timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise CacheError(f"{op} timed out after {timeout}s") from e
+    except git.GitError as e:
+        raise CacheError(f"{op} failed: {str(e).splitlines()[-1][:200]}") from e
+
+
 def fetch(root: Path, remote: str = "origin", timeout: float | None = 60) -> None:
     """Refresh refs/lensmd/origin/* from the server. Never touches local writes,
     never prompts for credentials, and gives up after ``timeout`` seconds."""
-    try:
-        git.run(root, "-c", "core.askPass=", "fetch", "-q", "--prune", "--no-tags", remote, FETCH_REFSPEC,
-                env=_noninteractive_env(), timeout=timeout)
-    except subprocess.TimeoutExpired as e:
-        raise CacheError(f"fetching lens caches from {remote!r} timed out after {timeout}s") from e
-    except git.GitError as e:
-        raise CacheError(f"could not fetch lens caches from {remote!r}: "
-                         f"{str(e).splitlines()[-1][:200]}") from e
+    _git_remote(root, f"fetching lens caches from {remote!r}",
+                "fetch", "-q", "--prune", "--no-tags", remote, FETCH_REFSPEC, timeout=timeout)
 
 
 def is_setup(root: Path, remote: str = "origin") -> bool:
@@ -614,18 +605,21 @@ def setup(root: Path, remote: str = "origin") -> bool:
     return True
 
 
-def remote_sha(root: Path, remote: str, branch: str) -> str | None:
-    out = git.run(root, "ls-remote", remote, REMOTE_NS + branch).split()
+def remote_sha(root: Path, remote: str, branch: str, timeout: float | None = 60) -> str | None:
+    out = _git_remote(root, f"ls-remote on {remote!r}",
+                      "ls-remote", remote, REMOTE_NS + branch, timeout=timeout).split()
     return out[0] if out else None
 
 
-def remote_branches(root: Path, remote: str) -> set[str]:
-    out = git.run(root, "ls-remote", "--heads", remote)
+def remote_branches(root: Path, remote: str, timeout: float | None = 60) -> set[str]:
+    out = _git_remote(root, f"listing branches on {remote!r}",
+                      "ls-remote", "--heads", remote, timeout=timeout)
     return {line.split("\t", 1)[1][len("refs/heads/"):] for line in out.splitlines() if "\t" in line}
 
 
-def remote_cache_branches(root: Path, remote: str) -> dict[str, str]:
-    out = git.run(root, "ls-remote", remote, REMOTE_NS + "*")
+def remote_cache_branches(root: Path, remote: str, timeout: float | None = 60) -> dict[str, str]:
+    out = _git_remote(root, f"listing cache refs on {remote!r}",
+                      "ls-remote", remote, REMOTE_NS + "*", timeout=timeout)
     refs = {}
     for line in out.splitlines():
         sha, ref = line.split("\t", 1)
@@ -634,14 +628,11 @@ def remote_cache_branches(root: Path, remote: str) -> dict[str, str]:
 
 
 def _fetch_one(root: Path, remote: str, branch: str, sha: str, timeout: float | None = 60) -> None:
-    try:
-        git.run(root, "-c", "core.askPass=", "fetch", "-q", "--no-tags", remote,
-                f"+{REMOTE_NS}{branch}:{ORIGIN_NS}{branch}",
-                env=_noninteractive_env(), timeout=timeout)
-    except subprocess.TimeoutExpired as e:
-        raise CacheError(f"fetching lens cache for {branch!r} timed out after {timeout}s") from e
+    _git_remote(root, f"fetching lens cache for {branch!r} from {remote!r}",
+                "fetch", "-q", "--no-tags", remote, f"+{REMOTE_NS}{branch}:{ORIGIN_NS}{branch}",
+                timeout=timeout)
     if ref_sha(root, ORIGIN_NS + branch) != sha:
-        raise CacheError("remote cache ref moved during fetch")
+        raise _RefMovedError("remote cache ref moved during fetch")
 
 
 def update_remote(root: Path, remote: str, branch: str, apply, message: str,
@@ -654,7 +645,8 @@ def update_remote(root: Path, remote: str, branch: str, apply, message: str,
         if old:
             try:
                 _fetch_one(root, remote, branch, old)
-            except CacheError:
+            except _RefMovedError:
+                time.sleep(min(2 ** attempt * 0.2, 5))
                 continue  # moved between ls-remote and fetch: retry
         current = snapshot_files(root, old)
         new_files = apply(dict(current))
@@ -678,14 +670,25 @@ def update_remote(root: Path, remote: str, branch: str, apply, message: str,
     raise CacheError(f"could not update {ref} after {retries} attempts (concurrent writers?)")
 
 
-def _push(root: Path, remote: str, lease: str, refspec: str) -> bool:
+def _push(root: Path, remote: str, lease: str, refspec: str, timeout: float | None = 60) -> bool:
     try:
-        git.run(root, "push", "-q", "--no-verify", lease, remote, refspec)
+        git.run(root, "-c", "core.askPass=", "push", "-q", "--no-verify", lease, remote, refspec,
+                env=_noninteractive_env(), timeout=timeout)
         return True
+    except subprocess.TimeoutExpired as e:
+        raise CacheError(f"push to {refspec.split(':')[-1]} timed out after {timeout}s") from e
     except git.GitError as e:
         if "stale info" in str(e):  # lost a compare-and-swap race: retry
             return False
         raise CacheError(f"push to {refspec.split(':')[-1]} failed: {e}") from e
+
+
+def _overlay_newer(root: Path, files: dict[str, str]):
+    """Return an apply(cur) overlay that keeps every incoming file unless cur's copy is provably newer."""
+    def apply(cur: dict[str, str]) -> dict[str, str]:
+        keep = {k: v for k, v in files.items() if not strictly_older(root, v, cur.get(k))}
+        return {**cur, **keep}
+    return apply
 
 
 def push_files(root: Path, remote: str, branch: str, files: dict[str, str]) -> str:
@@ -694,12 +697,7 @@ def push_files(root: Path, remote: str, branch: str, files: dict[str, str]) -> s
     for p in files:
         if not valid_snapshot_path(p):
             raise CacheError(f"refusing to push {p!r}")
-
-    def apply(cur):
-        keep = {k: v for k, v in files.items() if not strictly_older(root, v, cur.get(k))}
-        return {**cur, **keep}
-
-    return update_remote(root, remote, branch, apply, f"lensmd cache for {branch}")
+    return update_remote(root, remote, branch, _overlay_newer(root, files), f"lensmd cache for {branch}")
 
 
 def push_local(root: Path, remote: str, branch: str) -> str:
@@ -714,7 +712,8 @@ def push_local(root: Path, remote: str, branch: str) -> str:
 
 
 def merge(root: Path, remote: str, src: str, dst: str) -> str:
-    """PR merged: copy the PR branch's cache files over the base's (PR wins)."""
+    """PR merged: copy the PR branch's cache files over the base's (PR wins
+    unless the base's copy is provably newer)."""
     if src == dst:
         raise CacheError("source and destination branch are the same")
     sha = remote_sha(root, remote, src)
@@ -722,7 +721,7 @@ def merge(root: Path, remote: str, src: str, dst: str) -> str:
         return "nothing to merge"
     _fetch_one(root, remote, src, sha)
     files = snapshot_files(root, sha)
-    return update_remote(root, remote, dst, lambda cur: {**cur, **files},
+    return update_remote(root, remote, dst, _overlay_newer(root, files),
                          f"lensmd cache for {dst} (merged from {src})")
 
 
