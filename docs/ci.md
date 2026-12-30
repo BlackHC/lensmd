@@ -1,6 +1,6 @@
 # Presubmit setup
 
-`.github/workflows/lenses.yml` has two jobs.
+`.github/workflows/lenses.yml` has three jobs.
 
 | Job | Secrets | What it does |
 |-----|---------|--------------|
@@ -144,11 +144,13 @@ uv run lensmd copilot          # writes .github/instructions/lens--*.instruction
 ```
 
 Each generated file has an `applyTo` glob built from the lens's scope and
-contains the lens text. GitHub Copilot code review and the Copilot coding agent
-load these automatically for matching files. To get Copilot reviews on every
-PR, enable "Automatically request Copilot code review" in a ruleset. This is
-**advisory**: Copilot comments, it doesn't gate. The `lint` job enforces that
-the generated files stay in sync with the lenses (`lensmd copilot --check`).
+contains the lens text (any `exclude` patterns are conveyed in prose because
+Copilot's `applyTo` syntax has no exclusion globs). GitHub Copilot code review
+and the Copilot coding agent load these automatically for matching files. To get
+Copilot reviews on every PR, enable "Automatically request Copilot code review"
+in a ruleset. This is **advisory**: Copilot comments, it doesn't gate. The
+`lint` job enforces that the generated files stay in sync with the lenses
+(`lensmd copilot --check`).
 
 To use the Copilot CLI (or any other agent) as the gate instead,
 `--agent 'cmd:<command>'` sends the prompt on stdin and parses the JSON

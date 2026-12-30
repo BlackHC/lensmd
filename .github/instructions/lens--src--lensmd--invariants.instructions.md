@@ -27,8 +27,9 @@ lensmd is the thing that enforces lenses, so it gets one too.
 - A lens's scope can never reach outside the folder that contains the lens:
   scope/exclude patterns with `..`, absolute paths, drive letters, backslashes or
   empty segments are rejected when the lens is parsed, `Lens.covers()` only
-  matches paths under the lens's folder, and `lens lint` reports in-scope
-  symlinks that resolve outside the folder.
+  matches paths under the lens's folder, and both `lens lint` and `lens check`
+  reject in-scope symlinks that resolve outside the lens folder or outside the
+  lens's scoped file set.
 - Default scope (no `scope:` key) is the files directly in the lens's folder,
   not its subfolders.
 - Lens files (`*.lens.md`) and lens caches (anything under a `.lenses/` directory) are
@@ -46,7 +47,8 @@ lensmd is the thing that enforces lenses, so it gets one too.
 
 - A full-check agent answer that cannot be parsed, or that has an unknown
   verdict, is an `error`, never a pass (a witness judge's unparseable or
-  unknown-verdict answer escalates to a full check). A `pass` that lists any
+  unknown-verdict answer escalates to a full check). `run_claude` also fails
+  closed on non-zero exit status or `is_error: true`. A `pass` that lists any
   `error`-severity finding is downgraded to `fail`. `lens check` exits non-zero
   unless every checked lens passed.
 
@@ -77,9 +79,14 @@ lensmd is the thing that enforces lenses, so it gets one too.
   `--report`/`--summary`. Its pass cache lives in the git directory and, per
   branch, in the hidden cache refs (never in any branch's tree); cached passes
   only match when the content fingerprint, agent, model, and effort all match
-  (and under `--verify-witness`, only CI-origin passes skip the judge, and
-  those that were themselves witness-judged must also match the judge model and
-  judge effort), and `--force` bypasses cached passes and witnesses.
+  (backends without effort support normalize ignored `effort` to `None`, and
+  under `--verify-witness`, only CI-origin passes skip the judge, and those
+  that were themselves witness-judged must also match the judge model and judge
+  effort), a re-check ending in `fail` or `uncertain` invalidates any prior pass
+  receipt for that fingerprint locally (while transient `error` verdicts clear
+  the git-dir pass entry and, unless `--no-write-cache`, remove any local ref
+  pass/witness without tombstoning a valid remote pass), and `--force` bypasses
+  cached passes and witnesses.
   `lensmd new` and `lensmd copilot` are the only other commands that write
   working-tree files. `lensmd copilot` only removes files it generated itself
   (recognised by its marker comment).
@@ -94,7 +101,8 @@ lensmd is the thing that enforces lenses, so it gets one too.
   a branch, local writes are preferred over fetched ones unless the fetched copy
   is provably newer (computed at a descendant commit, per its banner or JSON
   `commit` field). `cache push` never replaces a provably newer server copy;
-  `cache merge` always lets the merged PR branch win.
+  `cache merge` lets the merged PR branch win except where the base branch's
+  copy is provably newer (computed at a descendant commit).
 - Caches are keyed by the remote branch name (the upstream of the local
   branch), except that a branch tracking the base branch under a different
   local name is keyed by its local name, so unmerged work is never written to

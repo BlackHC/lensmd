@@ -8,10 +8,12 @@ folder (no ``..``, no absolute paths, no symlink escapes).
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 # Single source of truth for the naming convention (see docs/naming.md).
 LENS_SUFFIX = ".lens.md"
@@ -22,7 +24,8 @@ WITNESS_SUFFIX = ".witness.json"
 
 DEFAULT_SCOPE = ("*",)  # files directly in the lens's folder
 KNOWN_KEYS = {"title", "scope", "exclude"}
-NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+NAME_PATTERN = r"[a-z0-9][a-z0-9._-]*"
+NAME_RE = re.compile(f"^{NAME_PATTERN}$")
 
 
 class LensError(Exception):
@@ -93,6 +96,8 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str | list[str]], str]:
             current_list_key = key
         elif value.startswith("[") and value.endswith("]"):
             inner = value[1:-1].strip()
+            if inner.endswith(","):
+                inner = inner[:-1].rstrip()
             data[key] = [_unquote(v) for v in inner.split(",")] if inner else []
         else:
             data[key] = _unquote(value)
@@ -121,6 +126,7 @@ def validate_pattern(pattern: str) -> str | None:
     return None
 
 
+@functools.lru_cache(maxsize=None)
 def glob_to_regex(pattern: str) -> re.Pattern:
     """Translate a folder-relative glob to a regex.
 
@@ -206,6 +212,47 @@ def _join(*parts: str) -> str:
     return "/".join(p for p in parts if p)
 
 
+def meta_path(lens_path: str, suffix: str) -> str | None:
+    """Derive ``<folder>/.lenses/<name><suffix>`` from a lens path, or None if invalid."""
+    if not lens_path.endswith(LENS_SUFFIX):
+        return None
+    p = PurePosixPath(lens_path)
+    name = p.name[: -len(LENS_SUFFIX)]
+    if not NAME_RE.match(name):
+        return None
+    parent = str(p.parent)
+    return _join("" if parent == "." else parent, META_DIR, name + suffix)
+
+
+JSON_BAD: Any = object()
+
+
+def opt_str(data: dict[str, Any], key: str, default: str | None = None) -> Any:
+    """Return string field or default if absent/None, else JSON_BAD."""
+    v = data.get(key)
+    if v is None:
+        return default
+    return v if isinstance(v, str) else JSON_BAD
+
+
+def opt_int(data: dict[str, Any], key: str) -> Any:
+    """Return int (non-bool) field or None if absent/None, else JSON_BAD."""
+    v = data.get(key)
+    if v is None:
+        return None
+    return v if isinstance(v, int) and not isinstance(v, bool) else JSON_BAD
+
+
+def int_or(data: dict[str, Any], key: str, default: int = 0) -> int:
+    v = data.get(key)
+    return v if isinstance(v, int) and not isinstance(v, bool) else default
+
+
+def str_or(data: dict[str, Any], key: str, default: str = "") -> str:
+    v = data.get(key)
+    return v if isinstance(v, str) else default
+
+
 def is_lens_metadata(repo_path: str) -> bool:
     """Lens files and lens cache are never part of any lens's scope."""
     p = PurePosixPath(repo_path)
@@ -262,12 +309,22 @@ def find_lens_paths(files: list[str]) -> list[str]:
 
 
 def symlink_escapes(root: Path, lens: Lens, files: list[str]) -> list[str]:
-    """Scoped files whose real location is outside the lens folder."""
+    """Scoped files whose real location is outside the lens folder or scoped file set."""
+    root_real = root.resolve()
     folder = (root / lens.folder).resolve()
+    scoped = set(lens.scope_files(files))
     bad = []
-    for f in lens.scope_files(files):
+    for f in sorted(scoped):
         real = (root / f).resolve()
         if folder != real and folder not in real.parents:
+            bad.append(f)
+            continue
+        try:
+            real_rel = real.relative_to(root_real).as_posix()
+        except ValueError:
+            bad.append(f)
+            continue
+        if real_rel not in scoped:
             bad.append(f)
     return bad
 

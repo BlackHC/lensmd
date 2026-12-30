@@ -1,15 +1,18 @@
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from lensmd import backends as lbackends
 from lensmd import cache as lcache
 from lensmd import check as lcheck
 from lensmd import cli, git
-from lensmd.check import affected_lenses, build_prompt, extract_json, to_result
-from lensmd.core import (LensError, glob_to_regex, parse_frontmatter, parse_lens,
+from lensmd.backends import extract_json
+from lensmd.check import affected_lenses, build_prompt, to_result
+from lensmd.core import (LensError, glob_to_regex, meta_path, parse_frontmatter, parse_lens,
                          symlink_escapes, validate_pattern)
 
 
@@ -527,14 +530,14 @@ def test_run_agy_settings_schema_and_stream_parsing(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(lines) + "\n", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    obj, _ = lcheck.run_agy(tmp_path, "AGY-PROMPT", "gemini-4-neon-high", 120)
+    obj, _ = lbackends.run_agy(tmp_path, "AGY-PROMPT", "gemini-4-neon-high", 120)
     assert obj == {"verdict": "pass", "summary": "ok", "findings": [], "cache": "m"}
     assert seen["cmd"][:5] == [
         "agy", "--input-format", "stream-json", "--output-format", "stream-json"
     ]
     assert seen["cmd"][-2:] == ["--model", "gemini-4-neon-high"]
     assert seen["input"] == {"event": "user", "message": {"content": "AGY-PROMPT"}}
-    assert seen["schema"] == lcheck.VERDICT_SCHEMA
+    assert seen["schema"] == lbackends.VERDICT_SCHEMA
     s = seen["settings"]
     assert s["agentMode"] == "" and s["toolPermission"] == "request-review"
     assert s["allowNonWorkspaceAccess"] is False
@@ -557,14 +560,14 @@ def test_agy_settings_denies_worktree_gitdir(tmp_path):
     wt.mkdir()
     (wt / ".git").write_text("gitdir: ../main.git/worktrees/wt\n")
 
-    deny = lcheck._agy_settings(wt).permissions.deny
+    deny = lbackends._agy_settings(wt).permissions.deny
     assert "read_file(.git)" in deny
     assert f"read_file({(wt / '.git').resolve().as_posix()})" in deny
     assert f"read_file({real_git.resolve().as_posix()})" in deny
 
 
 def test_verify_agy_surfaces_denied_actions_and_errors(tmp_path, monkeypatch):
-    monkeypatch.setattr(lcheck.shutil, "which", lambda name: "/usr/bin/agy" if name == "agy" else None)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/agy" if name == "agy" else None)
 
     def mock_agy_output(result_obj, stderr=""):
         line = json.dumps({"event": "result", "result": result_obj}) + "\n"
@@ -615,7 +618,7 @@ def test_parse_agy_stream_edge_cases():
         "event": "result",
         "result": {"status": "SUCCESS", "response": '{"verdict":"fail","summary":"s","findings":[],"cache":""}'},
     })
-    assert lcheck._parse_agy_stream(ndjson)["verdict"] == "fail"
+    assert lbackends._parse_agy_stream(ndjson)["verdict"] == "fail"
     # Non-SUCCESS status fails closed even if structured_output or response is present
     err_ndjson = json.dumps({
         "event": "result",
@@ -625,39 +628,39 @@ def test_parse_agy_stream_edge_cases():
             "structured_output": {"verdict": "pass", "summary": "", "findings": [], "cache": ""},
         },
     })
-    assert lcheck._parse_agy_stream(err_ndjson) is None
+    assert lbackends._parse_agy_stream(err_ndjson) is None
     # Single JSON envelope (--output-format json shape) is also accepted
     single = json.dumps({
         "status": "SUCCESS",
         "structured_output": {"verdict": "pass", "summary": "ok", "findings": [], "cache": ""},
     })
-    assert lcheck._parse_agy_stream(single)["verdict"] == "pass"
+    assert lbackends._parse_agy_stream(single)["verdict"] == "pass"
     # Garbage fails closed
-    assert lcheck._parse_agy_stream("not json at all") is None
+    assert lbackends._parse_agy_stream("not json at all") is None
 
 
 def test_backend_selection_and_detect_agent(monkeypatch):
     available = set()
-    monkeypatch.setattr(lcheck.shutil, "which", lambda name: f"/usr/bin/{name}" if name in available else None)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}" if name in available else None)
 
     with pytest.raises(ValueError, match="no agent found"):
-        lcheck.detect_agent()
+        lbackends.detect_agent()
 
     available.add("agy")
-    assert lcheck.detect_agent() == "agy"
-    assert lcheck.get_backend("agy") is lcheck.run_agy
+    assert lbackends.detect_agent() == "agy"
+    assert lbackends.get_backend("agy") is lbackends.run_agy
 
     available.add("codex")
-    assert lcheck.detect_agent() == "codex"
+    assert lbackends.detect_agent() == "codex"
 
     monkeypatch.setenv("LENS_AGENT", "agy")
-    assert lcheck.detect_agent() == "agy"
+    assert lbackends.detect_agent() == "agy"
 
     with pytest.raises(ValueError, match="not on PATH"):
-        lcheck.get_backend("claude")
+        lbackends.get_backend("claude")
 
     with pytest.raises(ValueError, match="unknown agent"):
-        lcheck.get_backend("gemini")
+        lbackends.get_backend("gemini")
 
 
 # --------------------------------------------------------------------------- #
@@ -684,9 +687,9 @@ def test_ci_pass_cache_persists_across_ephemeral_runners(remote_pair, tmp_path, 
 
     # Fake `agy` backend: passes api.lens.md, fails other.lens.md on o = -1, emits usage.
     called: list[str] = []
-    monkeypatch.setattr(lcheck.shutil, "which", lambda n: "/usr/bin/agy" if n == "agy" else None)
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/agy" if n == "agy" else None)
 
-    def fake_run_agy(root, prompt, model, timeout):
+    def fake_run_agy(root, prompt, model, timeout, *, effort=None):
         if "pkg/api.lens.md" in prompt:
             called.append("pkg/api.lens.md")
             out = {"verdict": "pass", "summary": "api ok", "findings": [], "cache": "api map"}
@@ -714,7 +717,7 @@ def test_ci_pass_cache_persists_across_ephemeral_runners(remote_pair, tmp_path, 
         }) + "\n"
         return out, raw
 
-    monkeypatch.setattr(lcheck, "run_agy", fake_run_agy)
+    monkeypatch.setattr(lbackends, "run_agy", fake_run_agy)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv("GITHUB_HEAD_REF", "feature")
     monkeypatch.setenv("GITHUB_BASE_REF", "main")
@@ -783,7 +786,7 @@ def test_pass_cache_respects_model_agent_and_force(remote_pair, tmp_path, monkey
     (repo / "pkg/api.py").write_text("x = 42\n")
     calls: list[tuple[str, str | None]] = []
 
-    def fake_verify(root, lens, prompt, agent, model, timeout):
+    def fake_verify(root, lens, prompt, agent, model, timeout, *, effort=None):
         calls.append((agent, model))
         return lcheck.Result(lens.path, "pass", "ok", agent=agent, model=model, duration_s=1.0)
 
@@ -906,8 +909,8 @@ def test_usage_extraction_formatting_and_to_result_cache_path(tmp_path, monkeypa
         },
         "structured_output": {"verdict": "pass", "summary": "ok", "findings": [], "cache": ""},
     })
-    cu = lcheck.extract_usage("claude", claude_stdout + "\n[stderr]\nwarn")
-    assert cu == lcheck.Usage(
+    cu = lbackends.extract_usage("claude", claude_stdout + "\n[stderr]\nwarn")
+    assert cu == lbackends.Usage(
         input_tokens=1200,
         cached_input_tokens=25000,
         cache_creation_tokens=5000,
@@ -915,13 +918,13 @@ def test_usage_extraction_formatting_and_to_result_cache_path(tmp_path, monkeypa
         turns=6,
         cost_usd=0.0421,
     )
-    assert lcheck.format_usage(cu) == "6 turns, 1.2k in (25.0k cached, 5.0k cache-write), 450 out, $0.04"
-    assert lcheck.format_usage(lcheck.Usage(input_tokens=2, cache_creation_tokens=4345, output_tokens=100)) == (
+    assert lbackends.format_usage(cu) == "6 turns, 1.2k in (25.0k cached, 5.0k cache-write), 450 out, $0.04"
+    assert lbackends.format_usage(lbackends.Usage(input_tokens=2, cache_creation_tokens=4345, output_tokens=100)) == (
         "2 in (4.3k cache-write), 100 out"
     )
 
     # agy usage extraction works even when agy aborts on denied_actions (AgentError)
-    monkeypatch.setattr(lcheck.shutil, "which", lambda n: "/usr/bin/agy" if n == "agy" else None)
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/agy" if n == "agy" else None)
     agy_line = json.dumps({
         "event": "result",
         "result": {
@@ -949,10 +952,10 @@ def test_usage_extraction_formatting_and_to_result_cache_path(tmp_path, monkeypa
     assert r_err.usage.cached_input_tokens == 33743
     assert r_err.usage.thinking_tokens == 791
     assert r_err.usage.turns == 23
-    assert lcheck.format_usage(r_err.usage) == "23 turns, 71.5k in (33.7k cached), 1.6k out (791 think)"
+    assert lbackends.format_usage(r_err.usage) == "23 turns, 71.5k in (33.7k cached), 1.6k out (791 think)"
 
     # sum_usage aggregates across results
-    tot = lcheck.sum_usage([
+    tot = lbackends.sum_usage([
         lcheck.Result("a.lens.md", "pass", "ok", usage=cu),
         r_err,
     ])
@@ -1051,13 +1054,13 @@ def test_tool_free_backends_and_witness_result_fail_closed(tmp_path, monkeypatch
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(env), stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_claude_run)
-    obj, _ = lcheck.run_claude(tmp_path, "WP", "claude-haiku-4-5", 60,
-                               schema=lcheck.WITNESS_VERDICT_SCHEMA, no_tools=True)
+    obj, _ = lbackends.run_claude(tmp_path, "WP", "claude-haiku-4-5", 60,
+                               schema=lbackends.WITNESS_VERDICT_SCHEMA, no_tools=True)
     assert obj == {"verdict": "pass", "summary": "verified", "findings": []}
     cmd = seen_cmds[-1]
     assert cmd[cmd.index("--tools") + 1] == ""
     assert "--allowedTools" not in cmd
-    assert json.loads(cmd[cmd.index("--json-schema") + 1]) == lcheck.WITNESS_VERDICT_SCHEMA
+    assert json.loads(cmd[cmd.index("--json-schema") + 1]) == lbackends.WITNESS_VERDICT_SCHEMA
     assert cmd[cmd.index("--model") + 1] == "claude-haiku-4-5"
 
     seen_agy = {}
@@ -1073,13 +1076,13 @@ def test_tool_free_backends_and_witness_result_fail_closed(tmp_path, monkeypatch
         return subprocess.CompletedProcess(cmd, 0, stdout=line, stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_agy_run)
-    obj, _ = lcheck.run_agy(tmp_path, "WP", "gemini-3.8-flash", 60,
-                            schema=lcheck.WITNESS_VERDICT_SCHEMA, no_tools=True)
+    obj, _ = lbackends.run_agy(tmp_path, "WP", "gemini-3.8-flash", 60,
+                            schema=lbackends.WITNESS_VERDICT_SCHEMA, no_tools=True)
     assert obj["verdict"] == "escalate"
     assert "--disable-slash-commands" in seen_agy["cmd"]
     assert seen_agy["cmd"][seen_agy["cmd"].index("--effort") + 1] == "low"
     assert "read_file(*)" in seen_agy["settings"]["permissions"]["deny"]
-    assert seen_agy["schema"] == lcheck.WITNESS_VERDICT_SCHEMA
+    assert seen_agy["schema"] == lbackends.WITNESS_VERDICT_SCHEMA
 
     # Backends without a tool-free mode (codex, cmd:) fail closed to escalate without running
     assert lcheck.verify_witness(tmp_path, LENS, "WP", "codex", None, 60).verdict == "escalate"
@@ -1116,7 +1119,7 @@ def test_witness_verification_end_to_end_escalation_and_lifecycle(remote_pair, t
         reasoning="x is assigned 123 which is positive",
     )]
 
-    def fake_local_verify(root, lens, prompt, agent, model, timeout):
+    def fake_local_verify(root, lens, prompt, agent, model, timeout, *, effort=None):
         return lcheck.Result(
             lens.path, "pass", "local ok", cache="api map",
             agent=agent, model=model, evidence=evidence, duration_s=12.0,
@@ -1141,23 +1144,23 @@ def test_witness_verification_end_to_end_escalation_and_lifecycle(remote_pair, t
     full_calls: list[str] = []
     judge_calls: list[tuple[str, str | None, str]] = []
 
-    def fake_full_verify(root, lens, prompt, agent, model, timeout):
+    def fake_full_verify(root, lens, prompt, agent, model, timeout, *, effort=None):
         full_calls.append(lens.path)
         return lcheck.Result(
             lens.path, "pass", "full ok", cache="api map", agent=agent, model=model,
             evidence=evidence, duration_s=30.0,
-            usage=lcheck.Usage(turns=8, input_tokens=5000, output_tokens=800),
+            usage=lbackends.Usage(turns=8, input_tokens=5000, output_tokens=800),
         )
 
     judge_verdict = {"verdict": "pass", "summary": "witness valid", "findings": []}
 
-    def fake_judge_verify(root, lens, prompt, agent, model, timeout):
+    def fake_judge_verify(root, lens, prompt, agent, model, timeout, *, effort=None):
         judge_calls.append((agent, model, prompt))
         return lcheck.Result(
             lens.path, judge_verdict["verdict"], judge_verdict["summary"],
             list(judge_verdict["findings"]),
             agent=agent, model=model, verified_by="witness", duration_s=1.5,
-            usage=lcheck.Usage(turns=1, input_tokens=900, output_tokens=80, cost_usd=0.01),
+            usage=lbackends.Usage(turns=1, input_tokens=900, output_tokens=80, cost_usd=0.01),
         )
 
     monkeypatch.setattr(cli, "verify", fake_full_verify)
@@ -1260,16 +1263,16 @@ def test_effort_flags_and_pass_cache_invalidation(remote_pair, tmp_path, monkeyp
 
     with monkeypatch.context() as m:
         m.setattr(subprocess, "run", fake_run)
-        lcheck.run_claude(tmp_path, "P", "claude-opus-5-6", 60, effort="medium")
+        lbackends.run_claude(tmp_path, "P", "claude-opus-5-6", 60, effort="medium")
         assert seen_cmds[-1][seen_cmds[-1].index("--effort") + 1] == "medium"
-        lcheck.run_claude(tmp_path, "P", "claude-opus-5-6", 60, schema=lcheck.WITNESS_VERDICT_SCHEMA,
+        lbackends.run_claude(tmp_path, "P", "claude-opus-5-6", 60, schema=lbackends.WITNESS_VERDICT_SCHEMA,
                           no_tools=True, effort="medium")
         assert seen_cmds[-1][seen_cmds[-1].index("--effort") + 1] == "medium"
         assert seen_cmds[-1][seen_cmds[-1].index("--tools") + 1] == ""
 
-        lcheck.run_agy(tmp_path, "P", "gemini-3.8-flash", 60, effort="high")
+        lbackends.run_agy(tmp_path, "P", "gemini-3.8-flash", 60, effort="high")
         assert seen_cmds[-1][seen_cmds[-1].index("--effort") + 1] == "high"
-        lcheck.run_agy(tmp_path, "P", "gemini-3.8-flash", 60, schema=lcheck.WITNESS_VERDICT_SCHEMA,
+        lbackends.run_agy(tmp_path, "P", "gemini-3.8-flash", 60, schema=lbackends.WITNESS_VERDICT_SCHEMA,
                        no_tools=True, effort="medium")
         assert seen_cmds[-1][seen_cmds[-1].index("--effort") + 1] == "medium"
 
@@ -1343,8 +1346,8 @@ def test_dataclass_round_trips_and_immutability():
     assert lcheck.Finding.from_json(f.to_json()) == f
     assert lcheck.Finding.from_json({"line": True}) is None
 
-    u = lcheck.Usage(turns=2, input_tokens=10, cost_usd=0.05)
-    assert bool(u) is True and bool(lcheck.Usage()) is False
+    u = lbackends.Usage(turns=2, input_tokens=10, cost_usd=0.05)
+    assert bool(u) is True and bool(lbackends.Usage()) is False
     assert u.to_json() == {"turns": 2, "input_tokens": 10, "cost_usd": 0.05}
 
     r = lcheck.Result("pkg/api.lens.md", "pass", "ok", findings=[f], evidence=[ev], usage=u)
@@ -1354,7 +1357,303 @@ def test_dataclass_round_trips_and_immutability():
     assert rj["usage"] == u.to_json()
     assert "raw" not in rj
 
-    for frozen in (cite, ev, w, p, f, u, lcache.Staleness(None, "no-commit"), lcheck.AGY_SETTINGS):
+    for frozen in (cite, ev, w, p, f, u, lcache.Staleness(None, "no-commit"), lbackends.AGY_SETTINGS):
         with pytest.raises(AttributeError):
             setattr(frozen, next(iter(frozen.__dataclass_fields__)), "mutated")
+
+
+# --------------------------------------------------------------------------- #
+# Regression tests for edge cases and hardening
+# --------------------------------------------------------------------------- #
+
+
+def test_head_affected_reads_ref_and_check_validates_checkout(repo, capsys, monkeypatch):
+    base_sha = git.run(repo, "rev-parse", "HEAD").strip()
+    sh(repo, "git", "checkout", "-q", "-b", "topic")
+    (repo / "other/new.lens.md").write_text("# New\n\n- o is positive.\n")
+    (repo / "other/o.py").write_text("o = 5\n")
+    sh(repo, "git", "add", "other/new.lens.md", "other/o.py")
+    sh(repo, "git", "commit", "-qm", "add lens on topic")
+    topic_sha = git.run(repo, "rev-parse", "HEAD").strip()
+
+    # Switch back to main: `affected --head topic` still reads lenses from `topic`
+    sh(repo, "git", "checkout", "-q", "main")
+    assert cli.main(["-C", str(repo), "affected", "--base", base_sha, "--head", topic_sha, "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert [a["lens"] for a in data["affected"]] == ["other/new.lens.md"]
+
+    # `check --head topic` and `prompt --head topic` reject mismatched HEAD
+    assert cli.main(["-C", str(repo), "check", "--base", base_sha, "--head", topic_sha,
+                     "--agent", "cmd:true", "--offline", "--summary", os.devnull]) == 2
+    assert "does not match checked-out HEAD" in capsys.readouterr().err
+    assert cli.main(["-C", str(repo), "prompt", "--base", base_sha, "--head", topic_sha]) == 2
+    assert "does not match checked-out HEAD" in capsys.readouterr().err
+
+    # Check out topic: dirty targeted file is rejected, unrelated untracked file is allowed
+    sh(repo, "git", "checkout", "-q", "topic")
+    (repo / "other/o.py").write_text("o = 999\n")
+    assert cli.main(["-C", str(repo), "check", "--base", base_sha, "--head", topic_sha,
+                     "--agent", "cmd:true", "--offline", "--summary", os.devnull]) == 2
+    assert "uncommitted changes to targeted files" in capsys.readouterr().err
+
+    (repo / "other/o.py").write_text("o = 5\n")
+    (repo / "unrelated.txt").write_text("ignore me\n")
+    monkeypatch.setattr(
+        cli, "verify",
+        lambda root, lens, prompt, agent, model, timeout, *, effort=None:
+            lcheck.Result(lens.path, "pass", "ok", agent=agent, model=model),
+    )
+    assert cli.main(["-C", str(repo), "check", "--base", base_sha, "--head", topic_sha,
+                     "--agent", "claude", "--offline", "--summary", os.devnull]) == 0
+
+
+def test_force_failure_invalidates_cached_pass_and_updates_status(remote_pair, capsys, monkeypatch):
+    repo, _ = remote_pair
+    (repo / "pkg/api.py").write_text("x = 2\n")
+    sh(repo, "git", "commit", "-qam", "change api")
+    sh(repo, "git", "push", "-q", "origin", "main")
+
+    verdict = {"v": "pass"}
+    calls = {"n": 0}
+
+    def fake_verify(root, lens, prompt, agent, model, timeout, *, effort=None):
+        calls["n"] += 1
+        ev = [lcache.EvidenceItem("c", (lcache.Citation("pkg/api.py", 1, 1),), "ok")] if verdict["v"] == "pass" else []
+        return lcheck.Result(lens.path, verdict["v"], verdict["v"], agent=agent, model=model, evidence=ev)
+
+    monkeypatch.setattr(cli, "verify", fake_verify)
+
+    # First check passes -> writes local ref + push to origin
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--offline", "--summary", os.devnull]) == 0
+    assert lcache.read_file(repo, "refs/lensmd/local/main", "pkg/.lenses/api.pass.json") is not None
+    assert cli.main(["-C", str(repo), "cache", "push", "--branch", "main"]) == 0
+    lcache.fetch(repo)
+    assert lcache.read_file(repo, "refs/lensmd/origin/main", "pkg/.lenses/api.pass.json") is not None
+
+    # Re-run with --force and fail -> removes local pass/witness and records failing local cache entry
+    verdict["v"] = "fail"
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--offline", "--force", "--summary", os.devnull]) == 1
+    assert lcache.read_file(repo, "refs/lensmd/local/main", "pkg/.lenses/api.pass.json") is None
+    assert lcache.read_file(repo, "refs/lensmd/local/main", "pkg/.lenses/api.witness.json") is None
+
+    # Status must report failed (not fresh from origin/main!)
+    capsys.readouterr()
+    assert cli.main(["-C", str(repo), "status"]) == 0
+    assert "failed (fail with claude" in capsys.readouterr().out
+
+    # Next non-force check must NOT resurrect the stale origin/main pass
+    calls["n"] = 0
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--offline", "--summary", os.devnull]) == 1
+    assert calls["n"] == 1
+
+
+def test_deleted_lenses_catches_extension_rename(repo, capsys):
+    sh(repo, "git", "mv", "pkg/api.lens.md", "pkg/api.txt")
+    sh(repo, "git", "commit", "-qm", "rename away from .lens.md")
+    changes = git.changes(repo, "HEAD~1", "HEAD")
+    assert lcheck.deleted_lenses(changes) == ["pkg/api.lens.md"]
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--head", "HEAD",
+                     "--agent", "cmd:false", "--offline", "--summary", os.devnull]) == 0
+    assert "pkg/api.lens.md: lens DELETED" in capsys.readouterr().out
+
+
+def test_run_claude_fails_closed_on_nonzero_and_is_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/claude" if n == "claude" else None)
+
+    # is_error: true -> AgentError -> verdict error
+    err_env = json.dumps({"is_error": True, "result": "credit balance too low"})
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=err_env, stderr=""),
+    )
+    r1 = lcheck.verify(tmp_path, LENS, "prompt", "claude", None, 60)
+    assert r1.verdict == "error" and "credit balance too low" in r1.summary
+
+    # Non-zero exit status even with JSON stdout -> AgentError -> verdict error
+    ok_looking = json.dumps({"structured_output": {"verdict": "pass", "summary": "ok", "findings": [], "cache": ""}})
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout=ok_looking, stderr="boom"),
+    )
+    r2 = lcheck.verify(tmp_path, LENS, "prompt", "claude", None, 60)
+    assert r2.verdict == "error" and "exited with status 1" in r2.summary
+
+
+def test_codex_normalizes_ignored_effort_in_pass_cache(repo, monkeypatch):
+    (repo / "pkg/api.py").write_text("x = 99\n")
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_codex(root, prompt, model, timeout):
+        calls.append((model or "", None))
+        return {"verdict": "pass", "summary": "ok", "findings": [], "cache": ""}, ""
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/codex" if n == "codex" else None)
+    monkeypatch.setattr(lbackends, "run_codex", fake_codex)
+
+    assert cli.main(["-C", str(repo), "check", "--agent", "codex", "--effort", "high",
+                     "--offline", "--summary", os.devnull]) == 0
+    assert len(calls) == 1
+    # Changing --effort on codex must still hit pass cache because codex normalizes effort to None
+    assert cli.main(["-C", str(repo), "check", "--agent", "codex", "--effort", "low",
+                     "--offline", "--summary", os.devnull]) == 0
+    assert len(calls) == 1
+
+
+def test_symlink_escapes_gitignored_gitdir_and_cmd_check_rejects(repo, capsys):
+    (repo / ".gitignore").write_text("pkg/secret.py\n")
+    (repo / "pkg/secret.py").write_text("SECRET = 1\n")
+    (repo / "pkg/link_secret.py").symlink_to(repo / "pkg/secret.py")
+
+    lens = parse_lens("pkg/api.lens.md", (repo / "pkg/api.lens.md").read_text())
+    assert symlink_escapes(repo, lens, git.list_files(repo)) == ["pkg/link_secret.py"]
+    assert cli.main(["-C", str(repo), "lint"]) == 1
+    assert cli.main(["-C", str(repo), "check", "--agent", "cmd:true", "--offline", "--summary", os.devnull]) == 2
+    assert "symlink that resolves outside" in capsys.readouterr().err
+
+    # Root recursive lens rejects symlink to .git/config
+    (repo / "pkg/link_secret.py").unlink()
+    (repo / "root.lens.md").write_text("---\nscope: ['**']\n---\n# Root\n- claim\n")
+    (repo / "link_gitcfg.py").symlink_to(repo / ".git/config")
+    root_lens = parse_lens("root.lens.md", (repo / "root.lens.md").read_text())
+    assert symlink_escapes(repo, root_lens, git.list_files(repo)) == ["link_gitcfg.py"]
+
+
+def test_cache_merge_preserves_newer_base_and_update_remote_fails_fast(remote_pair, monkeypatch):
+    repo, _ = remote_pair
+    c0 = git.run(repo, "rev-parse", "HEAD").strip()
+    (repo / "pkg/api.py").write_text("x = 50\n")
+    sh(repo, "git", "commit", "-qam", "c1")
+    sh(repo, "git", "push", "-q", "origin", "main")
+    c1 = git.run(repo, "rev-parse", "HEAD").strip()
+
+    # Base has newer c1 cache, PR has stale c0 cache for A and new cache for B
+    lcache.push_files(repo, "origin", "main", {A: banner(c1, "main-newer")})
+    lcache.push_files(repo, "origin", "feature", {A: banner(c0, "pr-older"), B: banner(c0, "pr-new-b")})
+    assert lcache.merge(repo, "origin", "feature", "main") == "updated"
+    rf = remote_files(repo, "main")
+    assert "main-newer" in rf[A]
+    assert "pr-new-b" in rf[B]
+
+    # update_remote fails fast on CacheError (e.g. timeout), but retries on _RefMovedError
+    attempts = {"n": 0}
+
+    def fail_timeout(root, remote, branch, sha, timeout=60):
+        attempts["n"] += 1
+        raise lcache.CacheError("timed out")
+
+    monkeypatch.setattr(lcache, "_fetch_one", fail_timeout)
+    with pytest.raises(lcache.CacheError, match="timed out"):
+        lcache.update_remote(repo, "origin", "main", lambda cur: cur, "m", retries=5)
+    assert attempts["n"] == 1
+
+    attempts["n"] = 0
+    monkeypatch.setattr(lcache.time, "sleep", lambda _: None)
+
+    def fail_moved(root, remote, branch, sha, timeout=60):
+        attempts["n"] += 1
+        raise lcache._RefMovedError("moved")
+
+    monkeypatch.setattr(lcache, "_fetch_one", fail_moved)
+    with pytest.raises(lcache.CacheError, match="after 3 attempts"):
+        lcache.update_remote(repo, "origin", "main", lambda cur: cur, "m", retries=3)
+    assert attempts["n"] == 3
+
+
+def test_cli_and_parser_edge_cases(repo, capsys):
+    # Trailing comma in inline frontmatter list
+    meta, _ = parse_frontmatter('---\nscope: ["*.py",]\n---\n- claim\n')
+    assert meta["scope"] == ["*.py"]
+
+    # cmd_new respects -C DIR and validates lens name
+    assert cli.main(["-C", str(repo), "new", "pkg/extra"]) == 0
+    assert (repo / "pkg/extra.lens.md").is_file()
+    with pytest.raises(SystemExit):
+        cli.main(["-C", str(repo), "new", "pkg/Bad Name"])
+
+    # cmd_which respects -C DIR and does not dereference symlinks
+    (repo / "pkg/link_out.py").symlink_to(repo / "other/o.py")
+    capsys.readouterr()
+    assert cli.main(["-C", str(repo), "which", "pkg/link_out.py"]) == 0
+    out = capsys.readouterr().out
+    assert "pkg/link_out.py: pkg/api.lens.md" in out
+
+    # Clean up untracked files from earlier sub-checks before testing merge-base diff
+    (repo / "pkg/extra.lens.md").unlink()
+    (repo / "pkg/link_out.py").unlink()
+
+    # Working-tree diff with --base main on a branch behind main uses merge-base
+    sh(repo, "git", "checkout", "-q", "-b", "behind")
+    sh(repo, "git", "checkout", "-q", "main")
+    (repo / "other/o.py").write_text("o = 42\n")
+    sh(repo, "git", "commit", "-qam", "advance main")
+    sh(repo, "git", "checkout", "-q", "behind")
+    (repo / "pkg/api.py").write_text("x = 7\n")
+    chs = git.changes(repo, "main", None)
+    assert [c.path for c in chs] == ["pkg/api.py"]
+
+    # copilot_files detects filename collisions (a/b.lens.md vs a--b.lens.md)
+    (repo / "pkg--api.lens.md").write_text("# Collide\n\n- claim\n")
+    assert cli.main(["-C", str(repo), "copilot", "--check"]) == 1
+    assert "collision" in capsys.readouterr().err
+
+
+def test_meta_path():
+    assert meta_path("pkg/api.lens.md", ".cache.md") == "pkg/.lenses/api.cache.md"
+    assert meta_path("root.lens.md", ".pass.json") == ".lenses/root.pass.json"
+    assert meta_path("pkg/api.md", ".cache.md") is None
+    assert meta_path("pkg/Bad Name.lens.md", ".cache.md") is None
+
+
+def test_transient_error_does_not_tombstone_remote_pass(remote_pair, monkeypatch):
+    repo, _ = remote_pair
+    (repo / "pkg/api.py").write_text("x = 2\n")
+    sh(repo, "git", "commit", "-qam", "change api")
+    sh(repo, "git", "push", "-q", "origin", "main")
+
+    verdict = {"v": "pass"}
+    calls = {"n": 0}
+
+    def fake_verify(root, lens, prompt, agent, model, timeout, *, effort=None):
+        calls["n"] += 1
+        return lcheck.Result(lens.path, verdict["v"], verdict["v"], agent=agent, model=model)
+
+    monkeypatch.setattr(cli, "verify", fake_verify)
+
+    # Pass and push to origin
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--offline", "--summary", os.devnull]) == 0
+    assert cli.main(["-C", str(repo), "cache", "push", "--branch", "main"]) == 0
+    lcache.fetch(repo)
+
+    # Transient error during --force removes local pass ref, but does not tombstone valid remote pass
+    verdict["v"] = "error"
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--offline", "--force", "--summary", os.devnull]) == 1
+    assert lcache.read_file(repo, "refs/lensmd/local/main", "pkg/.lenses/api.pass.json") is None
+
+    calls["n"] = 0
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--offline", "--summary", os.devnull]) == 0
+    assert calls["n"] == 0
+
+
+def test_staleness_diverged_reports_cache_side_changes(repo):
+    c0 = git.run(repo, "rev-parse", "HEAD").strip()
+    sh(repo, "git", "switch", "-q", "-c", "side", c0)
+    (repo / "pkg/api.py").write_text("x = 999\n")
+    sh(repo, "git", "commit", "-qam", "side modifies pkg/api.py")
+    side = git.run(repo, "rev-parse", "HEAD").strip()
+    sh(repo, "git", "switch", "-q", "main")
+    lens = parse_lens("pkg/api.lens.md", (repo / "pkg/api.lens.md").read_text())
+
+    for head in (None, "HEAD"):
+        st = lcache.staleness(repo, banner(side, "x"), lens, head=head)
+        assert st.status == "diverged"
+        assert st.changed == ("pkg/api.py",)
+
+
+
 

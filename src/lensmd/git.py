@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +44,10 @@ def list_files(root: Path, ref: str | None = None) -> list[str]:
     return sorted({f for f in out.split("\0") if f})
 
 
+def read_blob(root: Path, ref: str, path: str) -> str:
+    return run(root, "cat-file", "-p", f"{ref}:{path}")
+
+
 @dataclass(frozen=True)
 class Change:
     status: str  # A, M, D, R, C, T
@@ -78,13 +83,20 @@ def default_base(root: Path) -> str:
     return "HEAD"
 
 
-def changes(root: Path, base: str, head: str | None) -> list[Change]:
+def _working_base(root: Path, base: str) -> str:
+    mb = run(root, "merge-base", "HEAD", base, check=False).strip()
+    return mb or base
+
+
+def changes(root: Path, base: str, head: str | None, *, merge_base: bool = True) -> list[Change]:
     """Changes from ``base`` to ``head``; if ``head`` is None, to the working tree
     (including staged, unstaged and untracked files)."""
     if head:
-        out = run(root, "diff", "--name-status", "-z", "-M", f"{base}...{head}")
+        rng = [f"{base}...{head}"] if merge_base else [base, head]
+        out = run(root, "diff", "--name-status", "-z", "-M", *rng)
         return _parse_name_status(out)
-    out = run(root, "diff", "--name-status", "-z", "-M", base)
+    target = _working_base(root, base) if merge_base else base
+    out = run(root, "diff", "--name-status", "-z", "-M", target)
     result = _parse_name_status(out)
     untracked = run(root, "ls-files", "-o", "--exclude-standard", "-z")
     result += [Change("A", f) for f in untracked.split("\0") if f]
@@ -94,11 +106,11 @@ def changes(root: Path, base: str, head: str | None) -> list[Change]:
 def diff(root: Path, base: str, head: str | None, paths: list[str]) -> str:
     if not paths:
         return ""
-    rng = [f"{base}...{head}"] if head else [base]
+    rng = [f"{base}...{head}"] if head else [_working_base(root, base)]
     out = run(root, "diff", "-M", *rng, "--", *paths)
     if not head:  # untracked files don't show up in `git diff`
         tracked = set(run(root, "ls-files", "-z", "--", *paths).split("\0"))
         for p in paths:
             if p not in tracked and (root / p).is_file():
-                out += run(root, "diff", "--no-index", "/dev/null", p, check=False)
+                out += run(root, "diff", "--no-index", "--", os.devnull, p, check=False)
     return out

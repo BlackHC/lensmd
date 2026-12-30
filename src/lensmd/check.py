@@ -3,24 +3,23 @@
 from __future__ import annotations
 
 import json
-import os
-import re
-import shlex
-import shutil
 import subprocess
-import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from . import git
-from .cache import (Citation, EvidenceItem, PassRecord, Staleness, WitnessRecord, banner_commit,
-                    describe_staleness, sanitize_evidence, staleness)
-from .core import LENS_SUFFIX, Lens, is_lens_metadata
+from .backends import (EFFORT_AGENTS, TOOL_FREE_AGENTS, VERDICT_SCHEMA, WITNESS_VERDICT_SCHEMA,
+                       AgentError, Usage, extract_usage, get_backend)
+from .cache import (Citation, EvidenceItem, WitnessRecord, describe_staleness, sanitize_evidence,
+                    staleness)
+from .core import JSON_BAD, LENS_SUFFIX, Lens, is_lens_metadata, opt_int, opt_str
 
 MAX_DIFF_CHARS = 60_000
 MAX_SCOPE_LIST = 400
+MAX_WITNESS_CHARS = 200_000
+MAX_WITNESS_EXCERPTS = 100
 
 # --------------------------------------------------------------------------- #
 # Selecting lenses from a diff (both directions)
@@ -59,7 +58,14 @@ def affected_lenses(lenses: list[Lens], changes: list[git.Change]) -> list[Affec
 
 
 def deleted_lenses(changes: list[git.Change]) -> list[str]:
-    return [c.path for c in changes if c.status == "D" and c.path.endswith(LENS_SUFFIX)]
+    out = []
+    for c in changes:
+        if c.status == "D" and c.path.endswith(LENS_SUFFIX):
+            out.append(c.path)
+        elif (c.status == "R" and c.old_path and c.old_path.endswith(LENS_SUFFIX)
+              and not c.path.endswith(LENS_SUFFIX)):
+            out.append(c.old_path)
+    return out
 
 
 def uncovered_changes(lenses: list[Lens], changes: list[git.Change]) -> list[str]:
@@ -74,79 +80,7 @@ def uncovered_changes(lenses: list[Lens], changes: list[git.Change]) -> list[str
 
 
 # --------------------------------------------------------------------------- #
-# Verdict schema (strict-mode compatible: everything required, no extras)
-# --------------------------------------------------------------------------- #
-
-FINDING_ITEM_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["severity", "kind", "claim", "file", "line", "explanation", "suggestion"],
-    "properties": {
-        "severity": {"type": "string", "enum": ["error", "warning"]},
-        "kind": {
-            "type": "string",
-            "enum": ["code-violates-lens", "drift", "lens-stale", "lens-ambiguous", "other"],
-        },
-        "claim": {"type": "string"},
-        "file": {"type": ["string", "null"]},
-        "line": {"type": ["integer", "null"]},
-        "explanation": {"type": "string"},
-        "suggestion": {"type": "string"},
-    },
-}
-
-EVIDENCE_ITEM_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["claim", "citations", "reasoning"],
-    "properties": {
-        "claim": {"type": "string"},
-        "citations": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["file", "start_line", "end_line"],
-                "properties": {
-                    "file": {"type": "string"},
-                    "start_line": {"type": "integer"},
-                    "end_line": {"type": "integer"},
-                },
-            },
-        },
-        "reasoning": {"type": "string"},
-    },
-}
-
-VERDICT_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["verdict", "summary", "findings", "cache", "evidence"],
-    "properties": {
-        "verdict": {"type": "string", "enum": ["pass", "fail", "uncertain"]},
-        "summary": {"type": "string"},
-        "findings": {"type": "array", "items": FINDING_ITEM_SCHEMA},
-        "cache": {"type": "string"},
-        "evidence": {"type": "array", "items": EVIDENCE_ITEM_SCHEMA},
-    },
-}
-
-WITNESS_VERDICT_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["verdict", "summary", "findings"],
-    "properties": {
-        "verdict": {"type": "string", "enum": ["pass", "fail", "escalate"]},
-        "summary": {"type": "string"},
-        "findings": {"type": "array", "items": FINDING_ITEM_SCHEMA},
-    },
-}
-
-MAX_WITNESS_CHARS = 80_000
-MAX_WITNESS_EXCERPTS = 100
-
-# --------------------------------------------------------------------------- #
-# Prompt
+# Prompts
 # --------------------------------------------------------------------------- #
 
 FINDING_KINDS_GUIDE = """\
@@ -250,14 +184,19 @@ every relevant claim in `<lens>` holds.
 
 Verdicts:
 - `pass`: the diff and repo-verified excerpts clearly confirm every relevant
-  claim holds, with no error-severity findings and no material gaps.
-- `fail`: the diff or repo-verified excerpts show a clear contradiction
-  (`code-violates-lens`, `drift`, or `lens-stale`). Report each finding with
-  severity `error`.
+  claim holds, with no error-severity findings and no material gaps. For
+  negative or universal claims ("no function does X", "every path goes through
+  Y"), do NOT return `pass` if uncited files or lines could hide a violation;
+  choose `escalate` instead.
+- `fail`: the diff or repo-verified excerpts unambiguously prove a
+  contradiction (`code-violates-lens`, `drift`, or `lens-stale`). Report each
+  finding with severity `error`. Do NOT return `fail` merely because context is
+  missing — choose `escalate` instead.
 - `escalate`: the excerpts do not cover a relevant claim or in-scope file
-  needed to be sure (for example, the lens changed or the diff interacts with
-  uncited code), or the reasoning is incomplete/suspicious. Escalating triggers
-  a full agentic check — when in doubt, choose `escalate`, NEVER `pass`.
+  needed to be sure (for example, the lens changed, a universal/negative claim
+  needs whole-folder inspection, or the diff interacts with uncited code), or
+  the reasoning is incomplete/suspicious. Escalating triggers a full agentic
+  check — when in doubt, choose `escalate`, NEVER `pass`.
 
 """ + FINDING_KINDS_GUIDE + """
 
@@ -338,42 +277,11 @@ def render_cache(lens: Lens, body: str, commit: str) -> str:
     return CACHE_BANNER.format(lens=lens.path, commit=commit[:12]) + strip_banner(body.strip()) + "\n"
 
 
-def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
-                 base: str | None, head: str | None,
-                 cache: tuple[str, str] | None = None) -> str:
-    """``cache`` is (text, source) from cache.lookup(), or None."""
-    scoped = lens.scope_files(files)
-    reasons, instructions, diff, diff_desc = _diff_context(root, a, lens, base, head)
-
-    if cache:
-        text, source = cache
-        st = staleness(root, text, lens)
-        cache_block = (f"\n{describe_staleness(st)}\n\n"
-                       f"<cache source=\"{source}\" computed-at-commit=\"{st.commit or 'unknown'}\" "
-                       f"freshness=\"{st.status}\">\n"
-                       f"{strip_banner(text).rstrip()}\n</cache>")
-    else:
-        cache_block = "\n(no cache yet)"
-
+def _scope_listing(scoped: list[str]) -> str:
     listing = "\n".join(f"- {f}" for f in scoped[:MAX_SCOPE_LIST])
     if len(scoped) > MAX_SCOPE_LIST:
         listing += f"\n- ... and {len(scoped) - MAX_SCOPE_LIST} more"
-
-    return PROMPT_TEMPLATE.format(
-        lens_path=lens.path,
-        folder_display=lens.folder or "repository root",
-        scope=", ".join(f"`{p}`" for p in lens.scope),
-        exclude=", ".join(f"`{p}`" for p in lens.exclude) or "nothing",
-        lens_text=lens.text.strip(),
-        reasons=reasons,
-        instructions=instructions,
-        cache_block=cache_block,
-        n_scope=len(scoped),
-        scope_files=listing or "(none)",
-        diff_desc=diff_desc,
-        diff=diff.strip() or "(no diff)",
-        schema=json.dumps(VERDICT_SCHEMA, indent=1),
-    )
+    return listing or "(none)"
 
 
 def _diff_context(root: Path, a: Affected | None, lens: Lens, base: str | None,
@@ -394,6 +302,40 @@ def _diff_context(root: Path, a: Affected | None, lens: Lens, base: str | None,
         diff = diff[:MAX_DIFF_CHARS] + "\n... [diff truncated; read the files for the rest]"
         diff_desc += ", truncated"
     return reasons, instructions, diff, diff_desc
+
+
+def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
+                 base: str | None, head: str | None,
+                 cache: tuple[str, str] | None = None) -> str:
+    """``cache`` is (text, source) from cache.lookup(), or None."""
+    scoped = lens.scope_files(files)
+    reasons, instructions, diff, diff_desc = _diff_context(root, a, lens, base, head)
+
+    if cache:
+        text, source = cache
+        st = staleness(root, text, lens, head=head)
+        cache_block = (f"\n{describe_staleness(st)}\n\n"
+                       f"<cache source=\"{source}\" computed-at-commit=\"{st.commit or 'unknown'}\" "
+                       f"freshness=\"{st.status}\">\n"
+                       f"{strip_banner(text).rstrip()}\n</cache>")
+    else:
+        cache_block = "\n(no cache yet)"
+
+    return PROMPT_TEMPLATE.format(
+        lens_path=lens.path,
+        folder_display=lens.folder or "repository root",
+        scope=", ".join(f"`{p}`" for p in lens.scope),
+        exclude=", ".join(f"`{p}`" for p in lens.exclude) or "nothing",
+        lens_text=lens.text.strip(),
+        reasons=reasons,
+        instructions=instructions,
+        cache_block=cache_block,
+        n_scope=len(scoped),
+        scope_files=_scope_listing(scoped),
+        diff_desc=diff_desc,
+        diff=diff.strip() or "(no diff)",
+        schema=json.dumps(VERDICT_SCHEMA, indent=1),
+    )
 
 
 @dataclass(frozen=True)
@@ -485,12 +427,8 @@ def build_witness_prompt(root: Path, a: Affected | None, lens: Lens, files: list
                          hydrated: HydratedWitness) -> str:
     scoped = lens.scope_files(files)
     reasons, instructions, diff, diff_desc = _diff_context(root, a, lens, base, head)
-    listing = "\n".join(f"- {f}" for f in scoped[:MAX_SCOPE_LIST])
-    if len(scoped) > MAX_SCOPE_LIST:
-        listing += f"\n- ... and {len(scoped) - MAX_SCOPE_LIST} more"
     prover_agent = witness.agent or "unknown"
-    prover_model = witness.model
-    prover = f"{prover_agent}/{prover_model}" if prover_model else prover_agent
+    prover = f"{prover_agent}/{witness.model}" if witness.model else prover_agent
     payload = {
         "summary": witness.summary,
         "evidence": [e.to_json() for e in hydrated.evidence],
@@ -504,7 +442,7 @@ def build_witness_prompt(root: Path, a: Affected | None, lens: Lens, files: list
         reasons=reasons,
         instructions=instructions,
         n_scope=len(scoped),
-        scope_files=listing or "(none)",
+        scope_files=_scope_listing(scoped),
         diff_desc=diff_desc,
         diff=diff.strip() or "(no diff)",
         excerpts=hydrated.excerpts,
@@ -515,7 +453,7 @@ def build_witness_prompt(root: Path, a: Affected | None, lens: Lens, files: list
 
 
 # --------------------------------------------------------------------------- #
-# Backends
+# Findings, results, and verification harness
 # --------------------------------------------------------------------------- #
 
 
@@ -535,36 +473,14 @@ class Finding:
             return data
         if not isinstance(data, dict):
             return None
-        severity = data.get("severity")
-        if severity is None:
-            severity = ""
-        elif not isinstance(severity, str):
-            return None
-        kind = data.get("kind")
-        if kind is None:
-            kind = ""
-        elif not isinstance(kind, str):
-            return None
-        claim = data.get("claim")
-        if claim is None:
-            claim = ""
-        elif not isinstance(claim, str):
-            return None
-        file = data.get("file")
-        if file is not None and not isinstance(file, str):
-            return None
-        line = data.get("line")
-        if line is not None and (not isinstance(line, int) or isinstance(line, bool)):
-            return None
-        explanation = data.get("explanation")
-        if explanation is None:
-            explanation = ""
-        elif not isinstance(explanation, str):
-            return None
-        suggestion = data.get("suggestion")
-        if suggestion is None:
-            suggestion = ""
-        elif not isinstance(suggestion, str):
+        severity = opt_str(data, "severity", "")
+        kind = opt_str(data, "kind", "")
+        claim = opt_str(data, "claim", "")
+        file = opt_str(data, "file")
+        line = opt_int(data, "line")
+        explanation = opt_str(data, "explanation", "")
+        suggestion = opt_str(data, "suggestion", "")
+        if JSON_BAD in (severity, kind, claim, file, line, explanation, suggestion):
             return None
         return cls(
             severity=severity,
@@ -586,37 +502,6 @@ class Finding:
             "explanation": self.explanation,
             "suggestion": self.suggestion,
         }
-
-
-@dataclass(frozen=True)
-class Usage:
-    turns: int | None = None
-    input_tokens: int | None = None
-    cached_input_tokens: int | None = None
-    cache_creation_tokens: int | None = None
-    output_tokens: int | None = None
-    thinking_tokens: int | None = None
-    total_tokens: int | None = None
-    cost_usd: float | None = None
-
-    def __bool__(self) -> bool:
-        return any(v is not None for v in (
-            self.turns, self.input_tokens, self.cached_input_tokens,
-            self.cache_creation_tokens, self.output_tokens,
-            self.thinking_tokens, self.total_tokens, self.cost_usd,
-        ))
-
-    def to_json(self) -> dict[str, int | float]:
-        out: dict[str, int | float] = {}
-        for k in (
-            "turns", "input_tokens", "cached_input_tokens",
-            "cache_creation_tokens", "output_tokens",
-            "thinking_tokens", "total_tokens", "cost_usd",
-        ):
-            v = getattr(self, k)
-            if v is not None:
-                out[k] = v
-        return out
 
 
 @dataclass
@@ -662,20 +547,6 @@ class Result:
             "duration_s": self.duration_s,
             "usage": self.usage.to_json(),
         }
-
-
-def extract_json(text: str) -> dict[str, Any] | None:
-    """Find the verdict object in an agent's free-text answer."""
-    text = text.strip()
-    fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
-    for candidate in [text, *fenced, text[text.find("{"): text.rfind("}") + 1]]:
-        try:
-            obj = json.loads(candidate)
-        except (json.JSONDecodeError, ValueError):
-            continue
-        if isinstance(obj, dict) and "verdict" in obj:
-            return obj
-    return None
 
 
 def _parse_findings(raw_findings: object) -> list[Finding] | None:
@@ -734,433 +605,43 @@ def to_witness_result(lens: Lens, obj: dict[str, Any] | None, raw: str) -> Resul
                   raw=raw, verified_by="witness")
 
 
-# No Bash at all: even "read-only" git subcommands accept --output=<file>.
-# The diff is already in the prompt, so file reads and search are enough.
-READ_ONLY_TOOLS = ["Read", "Grep", "Glob"]
-
-
-def run_claude(root: Path, prompt: str, model: str | None, timeout: int, *,
-               schema: dict[str, Any] = VERDICT_SCHEMA, no_tools: bool = False,
-               effort: str | None = None) -> tuple[dict[str, Any] | None, str]:
-    cmd = [
-        "claude", "-p",
-        "--output-format", "json",
-        "--json-schema", json.dumps(schema),
-    ]
-    if no_tools:
-        cmd += ["--tools", ""]
-    else:
-        cmd += ["--tools", ",".join(READ_ONLY_TOOLS), "--allowedTools", *READ_ONLY_TOOLS]
-    cmd += [
-        "--permission-mode", "dontAsk",
-        # The checked-out code may be untrusted (a PR): never load its project
-        # settings (hooks, plugins) or MCP servers.
-        "--setting-sources", "user",
-        "--strict-mcp-config",
-    ]
-    if model:
-        cmd += ["--model", model]
-    if effort:
-        cmd += ["--effort", effort]
-    proc = subprocess.run(cmd, cwd=root, input=prompt, capture_output=True,
-                          text=True, timeout=timeout)
-    raw = proc.stdout + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
-    try:
-        envelope = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return extract_json(proc.stdout), raw
-    if isinstance(envelope, dict):
-        if isinstance(envelope.get("structured_output"), dict):
-            return envelope["structured_output"], raw
-        if isinstance(envelope.get("result"), str):
-            return extract_json(envelope["result"]), raw
-    return None, raw
-
-
-def run_codex(root: Path, prompt: str, model: str | None, timeout: int, *,
-              schema: dict[str, Any] = VERDICT_SCHEMA) -> tuple[dict[str, Any] | None, str]:
-    with tempfile.TemporaryDirectory() as tmp:
-        schema_path = Path(tmp, "schema.json")
-        schema_path.write_text(json.dumps(schema))
-        last = Path(tmp, "last.txt")
-        cmd = ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check",
-               "--output-schema", str(schema_path), "-o", str(last)]
-        if model:
-            cmd += ["-m", model]
-        cmd.append("-")
-        proc = subprocess.run(cmd, cwd=root, input=prompt, capture_output=True,
-                              text=True, timeout=timeout)
-        out = last.read_text() if last.exists() else ""
-    raw = out + "\n[stdout]\n" + proc.stdout[-4000:] + "\n[stderr]\n" + proc.stderr[-4000:]
-    return extract_json(out), raw
-
-
-class AgentError(Exception):
-    """Structured failure reported by an agent backend (preserves raw output)."""
-
-    def __init__(self, message: str, raw: str = ""):
-        super().__init__(message)
-        self.raw = raw
-
-
-# Session-only settings override for Antigravity CLI (`agy --settings <file>`).
-# Deny rules take strict precedence over Ask/Allow in every mode. Workspace
-# file reads remain allowed by default; writes, shell, MCP, web and .git reads
-# are denied (`.git` otherwise falls into agy's implicit ask bucket, which in
-# headless mode aborts the turn with an empty response).
-AGY_BASE_DENY: tuple[str, ...] = (
-    "write_file(*)",
-    "command(*)",
-    "mcp(*)",
-    "read_url(*)",
-    "execute_url(*)",
-    "read_file(.git)",
-)
-
-
-@dataclass(frozen=True)
-class AgyPermissions:
-    allow: tuple[str, ...] = ()
-    ask: tuple[str, ...] = ()
-    deny: tuple[str, ...] = AGY_BASE_DENY
-
-    def to_json(self) -> dict[str, list[str]]:
-        return {"allow": list(self.allow), "ask": list(self.ask), "deny": list(self.deny)}
-
-
-@dataclass(frozen=True)
-class AgySettings:
-    agent_mode: str = ""
-    tool_permission: str = "request-review"
-    allow_non_workspace_access: bool = False
-    permissions: AgyPermissions = field(default_factory=AgyPermissions)
-
-    def to_json(self) -> dict[str, Any]:
-        return {
-            "agentMode": self.agent_mode,
-            "toolPermission": self.tool_permission,
-            "allowNonWorkspaceAccess": self.allow_non_workspace_access,
-            "permissions": self.permissions.to_json(),
-        }
-
-
-AGY_SETTINGS = AgySettings()
-
-
-def _agy_settings(root: Path, *, no_tools: bool = False) -> AgySettings:
-    """Build per-repo `agy --settings` with relative and absolute `.git` denies
-    (and deny `read_file(*)` as well when ``no_tools=True``)."""
-    deny = list(AGY_BASE_DENY)
-    git_entry = root / ".git"
-    extra_paths = [git_entry.resolve()]
-    if git_entry.is_file():
-        # Linked worktree or submodule pointer: `gitdir: <path>`
-        try:
-            first_line = git_entry.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
-        except (OSError, IndexError):
-            first_line = ""
-        if first_line.startswith("gitdir:"):
-            target = first_line.split(":", 1)[1].strip()
-            if target:
-                gd = Path(target)
-                if not gd.is_absolute():
-                    gd = (root / gd).resolve()
-                else:
-                    gd = gd.resolve()
-                extra_paths.append(gd)
-    for p in extra_paths:
-        rule = f"read_file({p.as_posix()})"
-        if rule not in deny:
-            deny.append(rule)
-    if no_tools:
-        deny.append("read_file(*)")
-    return AgySettings(
-        agent_mode=AGY_SETTINGS.agent_mode,
-        tool_permission=AGY_SETTINGS.tool_permission,
-        allow_non_workspace_access=AGY_SETTINGS.allow_non_workspace_access,
-        permissions=AgyPermissions(deny=tuple(deny)),
-    )
-
-
-def _extract_agy_result(stdout: str) -> dict[str, Any] | None:
-    """Return the terminal result payload from `agy` stream-json or json output."""
-    result_payload: dict[str, Any] | None = None
-    for line in stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            ev = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(ev, dict):
-            continue
-        if ev.get("event") == "result" and isinstance(ev.get("result"), dict):
-            result_payload = ev["result"]
-        elif "status" in ev and ("structured_output" in ev or "response" in ev or "error" in ev):
-            result_payload = ev
-    return result_payload
-
-
-def _format_denied_actions(denied: list[Any]) -> str:
-    parts = []
-    for item in denied:
-        if isinstance(item, dict):
-            action = item.get("action") or item.get("tool") or "tool"
-            target = item.get("target") or item.get("path") or ""
-            parts.append(f"{action}({target})" if target else str(action))
-        else:
-            parts.append(str(item))
-    return ", ".join(parts)
-
-
-def _parse_agy_stream(stdout: str) -> dict[str, Any] | None:
-    """Extract the verdict object from `agy --output-format stream-json` (or `json`)."""
-    result_payload = _extract_agy_result(stdout)
-    if result_payload is None:
-        return extract_json(stdout)
-    if result_payload.get("status") not in (None, "SUCCESS"):
-        return None
-    if isinstance(result_payload.get("structured_output"), dict):
-        return result_payload["structured_output"]
-    if isinstance(result_payload.get("response"), str):
-        return extract_json(result_payload["response"])
-    return None
-
-
-def run_agy(root: Path, prompt: str, model: str | None, timeout: int, *,
-            schema: dict[str, Any] = VERDICT_SCHEMA, no_tools: bool = False,
-            effort: str | None = None) -> tuple[dict[str, Any] | None, str]:
-    with tempfile.TemporaryDirectory() as tmp:
-        schema_path = Path(tmp, "schema.json")
-        schema_path.write_text(json.dumps(schema))
-        settings = Path(tmp, "settings.json")
-        settings.write_text(json.dumps(_agy_settings(root, no_tools=no_tools).to_json()))
-        cmd = [
-            "agy",
-            "--input-format", "stream-json",
-            "--output-format", "stream-json",
-            "--json-schema", str(schema_path),
-            "--settings", str(settings),
-        ]
-        if no_tools:
-            cmd += ["--disable-slash-commands"]
-        eff = effort or ("low" if no_tools else None)
-        if eff:
-            cmd += ["--effort", eff]
-        if model:
-            cmd += ["--model", model]
-        payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
-        proc = subprocess.run(cmd, cwd=root, input=payload, capture_output=True,
-                              text=True, timeout=timeout)
-    raw = proc.stdout + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
-    obj = _parse_agy_stream(proc.stdout)
-    if obj is not None:
-        return obj, raw
-    result_payload = _extract_agy_result(proc.stdout)
-    if result_payload is not None:
-        status = result_payload.get("status")
-        err = result_payload.get("error") or ""
-        if status not in (None, "SUCCESS"):
-            msg = f"agy returned status={status}" + (f": {err}" if err else "")
-            raise AgentError(msg, raw=raw)
-        denied = result_payload.get("denied_actions")
-        if isinstance(denied, list) and denied:
-            raise AgentError(
-                f"agy produced no output after headless permission denial: {_format_denied_actions(denied)}",
-                raw=raw,
-            )
-        if err:
-            raise AgentError(f"agy error: {err}", raw=raw)
-    return None, raw
-
-
-def run_command(command: str):
-    """Generic backend: prompt on stdin, answer (containing the JSON) on stdout.
-    Use for Copilot CLI or any other agent, e.g. --agent 'cmd:copilot -p -'.
-    UNSANDBOXED: the command runs with your permissions; sandbox it yourself."""
-    def runner(root: Path, prompt: str, model: str | None, timeout: int):
-        proc = subprocess.run(shlex.split(command), cwd=root, input=prompt,
-                              capture_output=True, text=True, timeout=timeout)
-        return extract_json(proc.stdout), proc.stdout + "\n[stderr]\n" + proc.stderr
-    return runner
-
-
-def get_backend(name: str):
-    if name.startswith("cmd:"):
-        return run_command(name[4:])
-    backends = {"claude": run_claude, "codex": run_codex, "agy": run_agy}
-    if name not in backends:
-        raise ValueError(f"unknown agent {name!r} (choose claude, codex, agy or cmd:<command>)")
-    if not shutil.which(name):
-        raise ValueError(f"'{name}' is not on PATH")
-    return backends[name]
-
-
-def detect_agent() -> str:
-    env = os.environ.get("LENS_AGENT")
-    if env:
-        return env
-    for name in ("claude", "codex", "agy"):
-        if shutil.which(name):
-            return name
-    raise ValueError("no agent found: install claude, codex or agy, or pass --agent")
-
-
-def _int(val: object) -> int | None:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return None
-    return int(val)
-
-
-def _float(val: object) -> float | None:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return None
-    return float(val)
-
-
-def _extract_claude_usage(stdout: str) -> Usage:
-    try:
-        envelope = json.loads(stdout)
-    except json.JSONDecodeError:
-        return Usage()
-    if not isinstance(envelope, dict):
-        return Usage()
-    u = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
-    cost = _float(envelope.get("total_cost_usd"))
-    return Usage(
-        turns=_int(envelope.get("num_turns")),
-        input_tokens=_int(u.get("input_tokens")),
-        cached_input_tokens=_int(u.get("cache_read_input_tokens")),
-        cache_creation_tokens=_int(u.get("cache_creation_input_tokens")),
-        output_tokens=_int(u.get("output_tokens")),
-        cost_usd=round(cost, 6) if cost is not None else None,
-    )
-
-
-def _extract_agy_usage(stdout: str) -> Usage:
-    payload = _extract_agy_result(stdout)
-    if not isinstance(payload, dict):
-        return Usage()
-    u = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
-    cached: int | None = None
-    for key in ("cache_read_tokens", "cached_input_tokens", "cache_read_input_tokens"):
-        cached = _int(u.get(key))
-        if cached is not None:
-            break
-    cost = _float(payload.get("total_cost_usd"))
-    return Usage(
-        turns=_int(payload.get("num_turns")),
-        input_tokens=_int(u.get("input_tokens")),
-        cached_input_tokens=cached,
-        output_tokens=_int(u.get("output_tokens")),
-        thinking_tokens=_int(u.get("thinking_tokens")),
-        total_tokens=_int(u.get("total_tokens")),
-        cost_usd=round(cost, 6) if cost is not None else None,
-    )
-
-
-def extract_usage(agent: str, raw: str) -> Usage:
-    """Extract normalized token/turn/cost usage from a backend's raw output."""
-    if not raw:
-        return Usage()
-    stdout = raw.split("\n[stderr]\n", 1)[0]
-    if agent == "claude":
-        return _extract_claude_usage(stdout)
-    if agent == "agy":
-        return _extract_agy_usage(stdout)
-    return Usage()
-
-
-def _fmt_tok(n: int) -> str:
-    if n >= 1_000_000:
-        return f"{n / 1_000_000:.2f}M"
-    if n >= 1_000:
-        return f"{n / 1_000:.1f}k"
-    return str(n)
-
-
-def format_usage(usage: Usage) -> str:
-    """Render a normalized Usage record as a compact one-line summary."""
-    if not usage:
-        return ""
-    parts: list[str] = []
-    if usage.turns is not None:
-        t = usage.turns
-        parts.append(f"{t} turn" if t == 1 else f"{t} turns")
-    in_tok = usage.input_tokens
-    cached_tok = usage.cached_input_tokens
-    cache_write = usage.cache_creation_tokens
-    if in_tok is not None or cached_tok or cache_write:
-        in_str = f"{_fmt_tok(in_tok or 0)} in"
-        cache_bits: list[str] = []
-        if cached_tok:
-            cache_bits.append(f"{_fmt_tok(cached_tok)} cached")
-        if cache_write:
-            cache_bits.append(f"{_fmt_tok(cache_write)} cache-write")
-        if cache_bits:
-            in_str += f" ({', '.join(cache_bits)})"
-        parts.append(in_str)
-    out_tok = usage.output_tokens
-    think_tok = usage.thinking_tokens
-    if out_tok is not None:
-        out_str = f"{_fmt_tok(out_tok)} out"
-        if think_tok:
-            out_str += f" ({_fmt_tok(think_tok)} think)"
-        parts.append(out_str)
-    if usage.cost_usd is not None:
-        parts.append(f"${usage.cost_usd:.2f}")
-    return ", ".join(parts)
-
-
-def sum_usage(results: list[Result]) -> Usage:
-    """Aggregate numeric usage metrics across multiple Results."""
-    def add_int(attr: str) -> int | None:
-        vals = [getattr(r.usage, attr) for r in results if getattr(r.usage, attr) is not None]
-        return sum(vals) if vals else None
-
-    costs = [r.usage.cost_usd for r in results if r.usage.cost_usd is not None]
-    return Usage(
-        turns=add_int("turns"),
-        input_tokens=add_int("input_tokens"),
-        cached_input_tokens=add_int("cached_input_tokens"),
-        cache_creation_tokens=add_int("cache_creation_tokens"),
-        output_tokens=add_int("output_tokens"),
-        thinking_tokens=add_int("thinking_tokens"),
-        total_tokens=add_int("total_tokens"),
-        cost_usd=round(sum(costs), 6) if costs else None,
-    )
-
-
-EFFORT_AGENTS = {"claude", "agy"}
-
-
-def verify(root: Path, lens: Lens, prompt: str, agent: str, model: str | None,
-           timeout: int, *, effort: str | None = None) -> Result:
+def _run_verification(lens: Lens, agent: str, model: str | None, timeout: int, *,
+                      invoke, parse, fail_verdict: str, timeout_label: str,
+                      verified_by: str = "") -> Result:
     t0 = time.monotonic()
     try:
-        backend = get_backend(agent)
-        if effort and agent in EFFORT_AGENTS:
-            obj, raw = backend(root, prompt, model, timeout, effort=effort)
-        else:
-            obj, raw = backend(root, prompt, model, timeout)
+        obj, raw = invoke(get_backend(agent))
     except subprocess.TimeoutExpired:
-        r = Result(lens.path, "error", f"agent timed out after {timeout}s")
+        r = Result(lens.path, fail_verdict, f"{timeout_label} timed out after {timeout}s",
+                   verified_by=verified_by)
     except AgentError as e:
-        r = Result(lens.path, "error", str(e), raw=e.raw)
+        r = Result(lens.path, fail_verdict, str(e), raw=e.raw, verified_by=verified_by)
     except (OSError, ValueError) as e:
-        r = Result(lens.path, "error", str(e))
+        r = Result(lens.path, fail_verdict, str(e), verified_by=verified_by)
     else:
-        r = to_result(lens, obj, raw)
+        r = parse(lens, obj, raw)
     r.agent = agent
     r.model = model
-    r.effort = effort
     r.duration_s = round(time.monotonic() - t0, 2)
     r.usage = extract_usage(agent, r.raw)
     return r
 
 
-TOOL_FREE_AGENTS = {"claude", "agy"}
+def verify(root: Path, lens: Lens, prompt: str, agent: str, model: str | None,
+           timeout: int, *, effort: str | None = None) -> Result:
+    effective_effort = effort if agent in EFFORT_AGENTS else None
+
+    def invoke(backend):
+        if agent in EFFORT_AGENTS:
+            return backend(root, prompt, model, timeout, effort=effective_effort)
+        return backend(root, prompt, model, timeout)
+
+    r = _run_verification(
+        lens, agent, model, timeout,
+        invoke=invoke, parse=to_result, fail_verdict="error", timeout_label="agent",
+    )
+    r.effort = effective_effort
+    return r
 
 
 def verify_witness(root: Path, lens: Lens, prompt: str, agent: str, model: str | None,
@@ -1173,27 +654,14 @@ def verify_witness(root: Path, lens: Lens, prompt: str, agent: str, model: str |
             f"backend {agent!r} does not support tool-free witness judging",
             agent=agent, model=model, judge_effort=effort, verified_by="witness",
         )
-    t0 = time.monotonic()
-    try:
-        backend = get_backend(agent)
-        if effort:
-            obj, raw = backend(root, prompt, model, timeout,
-                               schema=WITNESS_VERDICT_SCHEMA, no_tools=True, effort=effort)
-        else:
-            obj, raw = backend(root, prompt, model, timeout,
-                               schema=WITNESS_VERDICT_SCHEMA, no_tools=True)
-    except subprocess.TimeoutExpired:
-        r = Result(lens.path, "escalate", f"witness judge timed out after {timeout}s",
-                   verified_by="witness")
-    except AgentError as e:
-        r = Result(lens.path, "escalate", str(e), raw=e.raw, verified_by="witness")
-    except (OSError, ValueError) as e:
-        r = Result(lens.path, "escalate", str(e), verified_by="witness")
-    else:
-        r = to_witness_result(lens, obj, raw)
-    r.agent = agent
-    r.model = model
+    r = _run_verification(
+        lens, agent, model, timeout,
+        invoke=lambda backend: backend(
+            root, prompt, model, timeout,
+            schema=WITNESS_VERDICT_SCHEMA, no_tools=True, effort=effort,
+        ),
+        parse=to_witness_result, fail_verdict="escalate",
+        timeout_label="witness judge", verified_by="witness",
+    )
     r.judge_effort = effort
-    r.duration_s = round(time.monotonic() - t0, 2)
-    r.usage = extract_usage(agent, r.raw)
     return r
