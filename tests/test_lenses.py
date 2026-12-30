@@ -1655,5 +1655,201 @@ def test_staleness_diverged_reports_cache_side_changes(repo):
         assert st.changed == ("pkg/api.py",)
 
 
+def test_run_codex_args_extraction_and_missing_output(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, cwd, input, capture_output, text, timeout):
+        seen["cmd"] = cmd
+        seen["input"] = input
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        schema_path = Path(cmd[cmd.index("--output-schema") + 1])
+        seen["schema"] = json.loads(schema_path.read_text())
+        out_path.write_text('{"verdict":"pass","summary":"ok","findings":[],"cache":"m","evidence":[]}')
+        return subprocess.CompletedProcess(cmd, 0, stdout="codex stdout", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    obj, raw = lbackends.run_codex(tmp_path, "CODEX-PROMPT", "gpt-5-codex", 90)
+    assert obj == {"verdict": "pass", "summary": "ok", "findings": [], "cache": "m", "evidence": []}
+    assert seen["cmd"][:5] == ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check"]
+    assert seen["cmd"][-3:] == ["-m", "gpt-5-codex", "-"]
+    assert seen["schema"] == lbackends.VERDICT_SCHEMA
+    assert "codex stdout" in raw
+
+    # Missing -o output file fails closed to None
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="codex failed"),
+    )
+    obj2, raw2 = lbackends.run_codex(tmp_path, "CODEX-PROMPT", None, 90)
+    assert obj2 is None and "codex failed" in raw2
+
+
+def test_run_claude_fallbacks_and_verify_timeouts(tmp_path, monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda n: f"/usr/bin/{n}" if n == "claude" else None)
+
+    # Non-JSON stdout with exit code 0 falls back to extract_json
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, stdout='noise\n```json\n{"verdict":"pass","summary":"ok","findings":[],"cache":""}\n```', stderr=""
+        ),
+    )
+    obj, _ = lbackends.run_claude(tmp_path, "P", None, 30)
+    assert obj is not None and obj["verdict"] == "pass"
+
+    # Non-JSON stdout with non-zero exit raises AgentError
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 2, stdout="fatal crash", stderr="err"),
+    )
+    with pytest.raises(lbackends.AgentError, match="exited with status 2"):
+        lbackends.run_claude(tmp_path, "P", None, 30)
+
+    # JSON envelope with `result` string (no structured_output) extracts verdict
+    env_res = json.dumps({"result": '{"verdict":"fail","summary":"bad","findings":[],"cache":""}'})
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=env_res, stderr=""),
+    )
+    obj2, _ = lbackends.run_claude(tmp_path, "P", None, 30)
+    assert obj2 is not None and obj2["verdict"] == "fail"
+
+    # TimeoutExpired and OSError fail closed: error in verify(), escalate in verify_witness()
+    def raise_timeout(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, 12)
+
+    monkeypatch.setattr(subprocess, "run", raise_timeout)
+    r_to = lcheck.verify(tmp_path, LENS, "P", "claude", None, 12)
+    assert r_to.verdict == "error" and "timed out after 12s" in r_to.summary
+    w_to = lcheck.verify_witness(tmp_path, LENS, "P", "claude", None, 12)
+    assert w_to.verdict == "escalate" and "timed out after 12s" in w_to.summary
+
+    def raise_oserror(cmd, **kw):
+        raise OSError("exec failed")
+
+    monkeypatch.setattr(subprocess, "run", raise_oserror)
+    assert lcheck.verify(tmp_path, LENS, "P", "claude", None, 12).verdict == "error"
+    assert lcheck.verify_witness(tmp_path, LENS, "P", "claude", None, 12).verdict == "escalate"
+
+
+def test_witnesses_from_report_validation(tmp_path):
+    fp = "b" * 64
+    ev = [{"claim": "c", "citations": [{"file": "pkg/api.py", "start_line": 1, "end_line": 1}], "reasoning": "ok"}]
+    report = tmp_path / "r.json"
+    report.write_text(json.dumps([
+        {"lens": "pkg/api.lens.md", "verdict": "pass", "fingerprint": fp, "agent": "claude",
+         "model": "opus", "summary": "ok", "commit": "abcdef123456", "evidence": ev, "cached": False},
+        {"lens": "pkg/api.lens.md", "verdict": "pass", "fingerprint": fp, "agent": "claude",
+         "evidence": ev, "cached": True},
+        {"lens": "pkg/api.lens.md", "verdict": "fail", "fingerprint": fp, "agent": "claude", "evidence": ev},
+        {"lens": "pkg/api.lens.md", "verdict": "pass", "fingerprint": "bad", "agent": "claude", "evidence": ev},
+        {"lens": "pkg/api.lens.md", "verdict": "pass", "fingerprint": fp, "agent": "claude", "evidence": []},
+        {"lens": "../evil.lens.md", "verdict": "pass", "fingerprint": fp, "agent": "claude", "evidence": ev},
+    ]))
+    witnesses = cli._witnesses_from_report(str(report))
+    assert list(witnesses) == ["pkg/.lenses/api.witness.json"]
+    parsed = json.loads(witnesses["pkg/.lenses/api.witness.json"])
+    assert parsed["fingerprint"] == fp and parsed["agent"] == "claude" and len(parsed["evidence"]) == 1
+
+
+def test_frontmatter_errors_and_truncation_limits(repo, monkeypatch):
+    with pytest.raises(LensError, match="never closed"):
+        parse_frontmatter("---\ntitle: Oops\n")
+    with pytest.raises(LensError, match="without a key"):
+        parse_frontmatter("---\n- orphan\n---\nbody\n")
+    with pytest.raises(LensError, match="expected 'key: value'"):
+        parse_frontmatter("---\nnot valid\n---\nbody\n")
+
+    # Prompt truncation on large diff and large scope list
+    (repo / "pkg/api.py").write_text("x = '" + ("a" * 500) + "'\n")
+    [a] = affected(repo)
+    monkeypatch.setattr(lcheck, "MAX_DIFF_CHARS", 100)
+    monkeypatch.setattr(lcheck, "MAX_SCOPE_LIST", 1)
+    p = build_prompt(repo, a, a.lens, ["pkg/api.py", "pkg/handlers/h.py"], "HEAD", None)
+    assert "diff truncated" in p and "... and 1 more" in p
+
+    # hydrate_witness enforces MAX_WITNESS_EXCERPTS, MAX_WITNESS_CHARS, and missing files
+    lens = a.lens
+    files = git.list_files(repo)
+    (repo / "pkg/api.py").write_text("\n".join(f"line_{i} = {i}" for i in range(1, 20)) + "\n")
+    many_cites = tuple(lcache.Citation("pkg/api.py", i, i) for i in range(1, 6))
+    w = lcache.WitnessRecord(
+        lens=lens.path, fingerprint="0" * 64, verdict="pass", agent="claude",
+        evidence=(lcache.EvidenceItem("c", many_cites, "r"),),
+    )
+    monkeypatch.setattr(lcheck, "MAX_WITNESS_EXCERPTS", 2)
+    assert lcheck.hydrate_witness(repo, lens, files, w) is None
+
+    monkeypatch.setattr(lcheck, "MAX_WITNESS_EXCERPTS", 100)
+    monkeypatch.setattr(lcheck, "MAX_WITNESS_CHARS", 20)
+    assert lcheck.hydrate_witness(repo, lens, files, w) is None
+
+    monkeypatch.setattr(lcheck, "MAX_WITNESS_CHARS", 200_000)
+    assert lcheck.hydrate_witness(
+        repo, lens, ["pkg/missing.py"],
+        lcache.WitnessRecord(
+            lens=lens.path, fingerprint="0" * 64, verdict="pass", agent="claude",
+            evidence=(lcache.EvidenceItem("c", (lcache.Citation("pkg/missing.py", 1, 1),), "r"),),
+        ),
+    ) is None
+
+
+def test_cache_setup_drop_cli_and_status_filters(remote_pair, capsys):
+    repo, _ = remote_pair
+    assert not lcache.is_setup(repo)
+    assert lcache.setup(repo) is True
+    assert lcache.is_setup(repo)
+    assert lcache.setup(repo) is False
+
+    # cmd_cache drop refuses protected branch and keeps live branch
+    assert cli.main(["-C", str(repo), "cache", "drop", "main"]) == 1
+    assert "protected branch" in capsys.readouterr().err
+    assert cli.main(["-C", str(repo), "cache", "drop", "feature"]) == 0
+    assert "kept:" in capsys.readouterr().out
+
+    # cmd_status --agent / --model / --effort filters
+    lens = parse_lens("pkg/api.lens.md", (repo / "pkg/api.lens.md").read_text())
+    fp = cli.fingerprint(repo, lens, git.list_files(repo))
+    rec = lcache.PassRecord(
+        lens=lens.path, fingerprint=fp, verdict="pass",
+        agent="claude", model="opus", effort="medium", origin="ci", checked_at=100,
+    )
+    (git.git_dir(repo) / "lensmd-pass-cache.json").write_text(json.dumps({lens.path: rec.to_json()}))
+
+    capsys.readouterr()
+    assert cli.main(["-C", str(repo), "status", "--agent", "claude", "--model", "opus", "--effort", "medium"]) == 0
+    out_hit = capsys.readouterr().out
+    assert "fresh (passed with claude/opus (medium)" in out_hit and ", ci)" in out_hit
+
+    assert cli.main(["-C", str(repo), "status", "--agent", "codex"]) == 0
+    assert "stale" in capsys.readouterr().out
+
+
+def test_build_pages_renders_manifesto(tmp_path):
+    import importlib.util
+
+    repo_root = Path(__file__).resolve().parent.parent
+    script = repo_root / "scripts" / "build_pages.py"
+    spec = importlib.util.spec_from_file_location("build_pages", script)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    stripped = mod.strip_html_comments_outside_fences(
+        "Hello <!-- hidden --> world\n```html\n<!-- kept -->\n```\n"
+    )
+    assert "hidden" not in stripped and "<!-- kept -->" in stripped
+
+    rewritten = mod.rewrite_relative_links(
+        '<a href="../README.md#top">r</a><a href="https://example.com">x</a>', "docs"
+    )
+    assert "https://github.com/BlackHC/lensmd/blob/main/README.md#top" in rewritten
+    assert 'href="https://example.com"' in rewritten
+
+    anchored = mod.add_heading_anchors("<h2>Intro</h2><h3>Details</h3><h2>Intro</h2>")
+    assert 'id="intro"' in anchored and 'id="intro-1"' in anchored and 'class="heading-anchor"' in anchored
+
+
+
 
 
