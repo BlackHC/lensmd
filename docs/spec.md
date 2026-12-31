@@ -35,9 +35,10 @@ Only this YAML subset is accepted: `key: value`, `key: [a, b]`, and block lists
   `/`; `**` (as a whole segment) matches any number of folders.
 - **Default scope is the lens's own folder only** (`*`), not its subfolders.
   Opt in with `"**"`, `recursive`, or specific subfolders like `"handlers/**"`.
-- A lens can never see outside its folder. Patterns with `..`, absolute paths,
-  drive letters, backslashes or empty segments are rejected. `lensmd lint` also
-  rejects in-scope symlinks that resolve outside the folder.
+- A lens can never see outside its folder. Patterns with `.`, `..`, absolute
+  paths, drive letters, backslashes or empty segments are rejected. `lensmd lint`
+  and `lensmd check` also reject in-scope symlinks that resolve outside the
+  folder or scope.
 - Lens files and anything under a `.lenses/` folder are never in any lens's
   scope.
 - Scopes may overlap, both between lenses in one folder and with lenses in

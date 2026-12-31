@@ -1850,6 +1850,145 @@ def test_build_pages_renders_manifesto(tmp_path):
     assert 'id="intro"' in anchored and 'id="intro-1"' in anchored and 'class="heading-anchor"' in anchored
 
 
+def test_frontmatter_inline_list_quoting_and_dot_segments():
+    meta, _ = parse_frontmatter('---\nscope: ["a,b.py", \'c,d.py\', "e.py",]\n---\n- claim\n')
+    assert meta["scope"] == ["a,b.py", "c,d.py", "e.py"]
+
+    # Apostrophe inside an unquoted item does not swallow commas
+    meta2, _ = parse_frontmatter("---\nscope: [foo's.py, bar.py]\n---\n- claim\n")
+    assert meta2["scope"] == ["foo's.py", "bar.py"]
+
+    # Unclosed and mismatched quotes raise LensError
+    with pytest.raises(LensError, match="unclosed quote"):
+        parse_frontmatter('---\nscope: ["a.py]\n---\n- claim\n')
+    with pytest.raises(LensError, match="after closing quote"):
+        parse_frontmatter('---\nscope: ["a,b.py, "c.py"]\n---\n- claim\n')
+
+    # '.' path segments are rejected end-to-end in parse_lens
+    for bad in (".", "./*.py", "sub/./*.py", "sub/."):
+        assert validate_pattern(bad) is not None
+        with pytest.raises(LensError):
+            parse_lens("pkg/a.lens.md", f'---\nscope: ["{bad}"]\n---\n- claim\n')
 
 
+def test_sha256_repo_cache_and_lc_all_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("LC_ALL", "fr_FR.UTF-8")
+    assert lcache._noninteractive_env()["LC_ALL"] == "C"
+
+    sha256_repo = tmp_path / "sha256_repo"
+    sha256_repo.mkdir()
+    sh(sha256_repo, "git", "init", "-q", "--object-format=sha256", "-b", "main")
+    sh(sha256_repo, "git", "config", "user.email", "t@example.com")
+    sh(sha256_repo, "git", "config", "user.name", "t")
+    (sha256_repo / "pkg").mkdir()
+    (sha256_repo / "pkg/a.lens.md").write_text("---\nscope: ['*.py']\n---\n# A\n- claim\n")
+    (sha256_repo / "pkg/a.py").write_text("x = 1\n")
+    sh(sha256_repo, "git", "add", "-A")
+    sh(sha256_repo, "git", "commit", "-qm", "init")
+    head = git.run(sha256_repo, "rev-parse", "HEAD").strip()
+    assert len(head) == 64 and lcache.COMMIT_RE.match(head)
+
+    banner = f"<!-- lensmd cache for pkg/a.lens.md @ {head}: hints -->\nbody\n"
+    sha = lcache.make_snapshot(sha256_repo, {"pkg/.lenses/a.cache.md": banner}, "sha256 snapshot")
+    assert len(sha) == 64
+    assert lcache.snapshot_files(sha256_repo, sha) == {"pkg/.lenses/a.cache.md": banner}
+    assert lcache.banner_commit(banner) == head
+    lens = parse_lens("pkg/a.lens.md", (sha256_repo / "pkg/a.lens.md").read_text())
+    st = lcache.staleness(sha256_repo, banner, lens)
+    assert st.status == "current" and st.commit == head
+
+
+def test_fetch_snapshot_retries_and_exhaustion(remote_pair, monkeypatch):
+    repo, _ = remote_pair
+    lcache.push_files(repo, "origin", "feature", {A: "feat-val"})
+    real_fetch_one = lcache._fetch_one
+    calls = {"n": 0}
+
+    def flaky_fetch_one(root, remote, branch, sha_arg, timeout=60):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise lcache._RefMovedError("moved mid-fetch")
+        return real_fetch_one(root, remote, branch, sha_arg, timeout=timeout)
+
+    monkeypatch.setattr(lcache, "_fetch_one", flaky_fetch_one)
+    monkeypatch.setattr(lcache.time, "sleep", lambda _: None)
+    assert lcache.merge(repo, "origin", "feature", "main") == "updated"
+    assert calls["n"] >= 2
+
+    # gc(dry_run=True) also retries on _RefMovedError
+    calls["n"] = 0
+    actions = lcache.gc(repo, "origin", "main", set(), dry_run=True)
+    assert any(A in a for a in actions) and calls["n"] >= 2
+
+    # Exhausting retries raises CacheError without sleeping after the final attempt
+    sleeps = []
+    monkeypatch.setattr(lcache, "_fetch_one",
+                        lambda *a, **kw: (_ for _ in ()).throw(lcache._RefMovedError("always moving")))
+    monkeypatch.setattr(lcache.time, "sleep", sleeps.append)
+    with pytest.raises(lcache.CacheError, match="after 3 attempts"):
+        lcache._fetch_snapshot(repo, "origin", "main", retries=3)
+    assert len(sleeps) == 2
+
+
+def test_backends_fail_closed_and_gh_annotation_escaping(tmp_path, capsys, monkeypatch):
+    assert cli.gh_escape_prop("a,b:c%d\r\ne") == "a%2Cb%3Ac%25d%0D%0Ae"
+
+    # _print_result escapes file/title properties in GITHUB_ACTIONS output
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    r = lcheck.Result(
+        "pkg/a.lens.md", "fail", "bad",
+        findings=[lcheck.Finding("error", "drift", "claim", "pkg/a,b:c.py", 3, "expl", "sugg")],
+    )
+    cli._print_result(r, 1.0, False)
+    out = capsys.readouterr().out
+    assert "::error file=pkg/a%2Cb%3Ac.py,line=3,title=lens drift::" in out
+
+    # run_codex fails closed on non-zero exit even when -o file has valid pass JSON
+    def codex_nonzero(cmd, cwd, input, capture_output, text, timeout):
+        Path(cmd[cmd.index("-o") + 1]).write_text(
+            '{"verdict":"pass","summary":"stale","findings":[],"cache":"","evidence":[]}'
+        )
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom")
+
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "run", codex_nonzero)
+        obj, raw = lbackends.run_codex(tmp_path, "P", None, 60)
+        assert obj is None and "boom" in raw
+
+    # run_agy fails closed on non-zero exit (with or without result payload) and on missing status
+    agy_pass_line = json.dumps({"event": "result", "result": {
+        "status": "SUCCESS",
+        "structured_output": {"verdict": "pass", "summary": "ok", "findings": [], "cache": ""},
+    }}) + "\n"
+    agy_no_status = json.dumps({"event": "result", "result": {
+        "structured_output": {"verdict": "pass", "summary": "ok", "findings": [], "cache": ""},
+    }}) + "\n"
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "run",
+                  lambda cmd, **kw: subprocess.CompletedProcess(cmd, 2, stdout=agy_pass_line, stderr="err"))
+        with pytest.raises(lbackends.AgentError, match="exited with status 2"):
+            lbackends.run_agy(tmp_path, "P", None, 60)
+        m.setattr(subprocess, "run",
+                  lambda cmd, **kw: subprocess.CompletedProcess(cmd, 3, stdout="plain err", stderr=""))
+        with pytest.raises(lbackends.AgentError, match="exited with status 3"):
+            lbackends.run_agy(tmp_path, "P", None, 60)
+        m.setattr(subprocess, "run",
+                  lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=agy_no_status, stderr=""))
+        with pytest.raises(lbackends.AgentError, match="status=None"):
+            lbackends.run_agy(tmp_path, "P", None, 60)
+
+    # run_command fails closed on non-zero exit and forwards LENS_MODEL
+    seen_cmd_env = {}
+
+    def fake_cmd_run(cmd, cwd, input, capture_output, text, env, timeout):
+        seen_cmd_env["env"] = env
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout='{"verdict":"pass","summary":"ok","findings":[],"cache":""}', stderr="fail"
+        )
+
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "run", fake_cmd_run)
+        obj, raw = lbackends.run_command("my-agent")(tmp_path, "P", "my-model", 60)
+        assert obj is None and "fail" in raw
+        assert seen_cmd_env["env"]["LENS_MODEL"] == "my-model"
 

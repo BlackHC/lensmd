@@ -40,8 +40,7 @@ def _meta_path_re(suffix: str) -> re.Pattern[str]:
 CACHE_PATH_RE = _meta_path_re(CACHE_SUFFIX)
 PASS_PATH_RE = _meta_path_re(PASS_SUFFIX)
 WITNESS_PATH_RE = _meta_path_re(WITNESS_SUFFIX)
-COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
-EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+COMMIT_RE = re.compile(r"^[0-9a-f]{7,64}$")
 # Inside a snapshot every file lives under this prefix. GitHub refuses app tokens
 # (incl. the Actions GITHUB_TOKEN) that push trees containing .github/workflows/*
 # at the root, even to non-branch refs, and lenses can live in that folder.
@@ -134,7 +133,7 @@ def make_snapshot(root: Path, files: dict[str, str], message: str) -> str:
             )
     with tempfile.TemporaryDirectory() as tmp:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp, "index"))}
-        git.run(root, "read-tree", EMPTY_TREE, env=env)
+        git.run(root, "read-tree", "--empty", env=env)
         for path, text in sorted(files.items()):
             blob = git.run(root, "hash-object", "-w", "--stdin", input=text).strip()
             git.run(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{STORE_PREFIX}{path}", env=env)
@@ -149,7 +148,7 @@ def make_snapshot(root: Path, files: dict[str, str], message: str) -> str:
 # Freshness: newest wins, judged by the commit each cache was computed at
 # --------------------------------------------------------------------------- #
 
-BANNER_RE = re.compile(r"<!-- lensmd cache for \S+ @ ([0-9a-f]{7,40}):")
+BANNER_RE = re.compile(r"<!-- lensmd cache for \S+ @ ([0-9a-f]{7,64}):")
 
 
 def banner_commit(text: str | None) -> str | None:
@@ -558,6 +557,7 @@ def write_local(root: Path, branch: str, files: dict[str, str], *,
 
 
 NONINTERACTIVE = {
+    "LC_ALL": "C",
     "GIT_TERMINAL_PROMPT": "0",
     "GCM_INTERACTIVE": "never",
     "GIT_ASKPASS": "",
@@ -711,16 +711,30 @@ def push_local(root: Path, remote: str, branch: str) -> str:
     return result
 
 
+def _fetch_snapshot(root: Path, remote: str, branch: str, retries: int = 6) -> dict[str, str] | None:
+    """Fetch the current remote snapshot for ``branch``, retrying if the ref moves mid-fetch."""
+    for attempt in range(retries):
+        sha = remote_sha(root, remote, branch)
+        if not sha:
+            return None
+        try:
+            _fetch_one(root, remote, branch, sha)
+        except _RefMovedError:
+            if attempt + 1 < retries:
+                time.sleep(min(2 ** attempt * 0.2, 5))
+            continue
+        return snapshot_files(root, sha)
+    raise CacheError(f"could not fetch {REMOTE_NS}{branch} after {retries} attempts (ref kept moving)")
+
+
 def merge(root: Path, remote: str, src: str, dst: str) -> str:
     """PR merged: copy the PR branch's cache files over the base's (PR wins
     unless the base's copy is provably newer)."""
     if src == dst:
         raise CacheError("source and destination branch are the same")
-    sha = remote_sha(root, remote, src)
-    if not sha:
+    files = _fetch_snapshot(root, remote, src)
+    if files is None:
         return "nothing to merge"
-    _fetch_one(root, remote, src, sha)
-    files = snapshot_files(root, sha)
     return update_remote(root, remote, dst, _overlay_newer(root, files),
                          f"lensmd cache for {dst} (merged from {src})")
 
@@ -753,10 +767,9 @@ def gc(root: Path, remote: str, base: str, live_cache_paths: set[str],
         return {k: v for k, v in cur.items() if k in live_cache_paths}
 
     if dry_run:
-        sha = remote_sha(root, remote, base)
-        if sha:
-            _fetch_one(root, remote, base, sha)
-            prune(snapshot_files(root, sha))
+        cur = _fetch_snapshot(root, remote, base)
+        if cur is not None:
+            prune(cur)
     else:
         update_remote(root, remote, base, prune, f"lensmd cache for {base} (gc)")
     actions += [f"prune {base}: {p} (lens no longer exists)" for p in pruned]

@@ -342,6 +342,8 @@ def run_codex(root: Path, prompt: str, model: str | None, timeout: int, *,
                               text=True, timeout=timeout)
         out = last.read_text() if last.exists() else ""
     raw = out + "\n[stdout]\n" + proc.stdout[-4000:] + "\n[stderr]\n" + proc.stderr[-4000:]
+    if proc.returncode != 0:
+        return None, raw
     return extract_json(out), raw
 
 
@@ -453,18 +455,22 @@ def _format_denied_actions(denied: list[Any]) -> str:
     return ", ".join(parts)
 
 
-def _parse_agy_stream(stdout: str) -> dict[str, Any] | None:
-    """Extract the verdict object from `agy --output-format stream-json` (or `json`)."""
-    result_payload = _extract_agy_result(stdout)
-    if result_payload is None:
-        return extract_json(stdout)
-    if result_payload.get("status") not in (None, "SUCCESS"):
+def _verdict_from_agy_result(result_payload: dict[str, Any]) -> dict[str, Any] | None:
+    if result_payload.get("status") != "SUCCESS":
         return None
     if isinstance(result_payload.get("structured_output"), dict):
         return result_payload["structured_output"]
     if isinstance(result_payload.get("response"), str):
         return extract_json(result_payload["response"])
     return None
+
+
+def _parse_agy_stream(stdout: str) -> dict[str, Any] | None:
+    """Extract the verdict object from `agy --output-format stream-json` (or `json`)."""
+    result_payload = _extract_agy_result(stdout)
+    if result_payload is None:
+        return extract_json(stdout)
+    return _verdict_from_agy_result(result_payload)
 
 
 def run_agy(root: Path, prompt: str, model: str | None, timeout: int, *,
@@ -493,16 +499,19 @@ def run_agy(root: Path, prompt: str, model: str | None, timeout: int, *,
         proc = subprocess.run(cmd, cwd=root, input=payload, capture_output=True,
                               text=True, timeout=timeout)
     raw = proc.stdout + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
-    obj = _parse_agy_stream(proc.stdout)
-    if obj is not None:
-        return obj, raw
     result_payload = _extract_agy_result(proc.stdout)
     if result_payload is not None:
         status = result_payload.get("status")
         err = result_payload.get("error") or ""
-        if status not in (None, "SUCCESS"):
+        if status != "SUCCESS":
             msg = f"agy returned status={status}" + (f": {err}" if err else "")
             raise AgentError(msg, raw=raw)
+        if proc.returncode != 0:
+            msg = f"agy exited with status {proc.returncode}" + (f": {err}" if err else "")
+            raise AgentError(msg, raw=raw)
+        obj = _verdict_from_agy_result(result_payload)
+        if obj is not None:
+            return obj, raw
         denied = result_payload.get("denied_actions")
         if isinstance(denied, list) and denied:
             raise AgentError(
@@ -511,17 +520,25 @@ def run_agy(root: Path, prompt: str, model: str | None, timeout: int, *,
             )
         if err:
             raise AgentError(f"agy error: {err}", raw=raw)
-    return None, raw
+        return None, raw
+    if proc.returncode != 0:
+        raise AgentError(f"agy exited with status {proc.returncode}", raw=raw)
+    return extract_json(proc.stdout), raw
 
 
 def run_command(command: str):
     """Generic backend: prompt on stdin, answer (containing the JSON) on stdout.
     Use for Copilot CLI or any other agent, e.g. --agent 'cmd:copilot -p -'.
+    When ``model`` is specified, it is forwarded via ``LENS_MODEL`` in the environment.
     UNSANDBOXED: the command runs with your permissions; sandbox it yourself."""
     def runner(root: Path, prompt: str, model: str | None, timeout: int):
+        env = {**os.environ, "LENS_MODEL": model} if model else None
         proc = subprocess.run(shlex.split(command), cwd=root, input=prompt,
-                              capture_output=True, text=True, timeout=timeout)
-        return extract_json(proc.stdout), proc.stdout + "\n[stderr]\n" + proc.stderr
+                              capture_output=True, text=True, env=env, timeout=timeout)
+        raw = proc.stdout + "\n[stderr]\n" + proc.stderr
+        if proc.returncode != 0:
+            return None, raw
+        return extract_json(proc.stdout), raw
     return runner
 
 
