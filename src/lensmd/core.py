@@ -56,6 +56,36 @@ def _strip_comment(line: str) -> str:
     return line.rstrip()
 
 
+def _split_inline_list(inner: str) -> list[str]:
+    """Split a bracketed frontmatter list on commas outside quotes."""
+    items: list[str] = []
+    cur: list[str] = []
+    in_quote: str | None = None
+    closed_quote = False
+    for ch in inner:
+        if ch in "\"'" and in_quote is None and not closed_quote and not "".join(cur).strip():
+            in_quote = ch
+            cur.append(ch)
+        elif ch == in_quote:
+            in_quote = None
+            closed_quote = True
+            cur.append(ch)
+        elif ch == "," and in_quote is None:
+            items.append(_unquote("".join(cur)))
+            cur = []
+            closed_quote = False
+        else:
+            if closed_quote and not ch.isspace():
+                raise LensError(f"unexpected character {ch!r} after closing quote in frontmatter list")
+            cur.append(ch)
+    if in_quote is not None:
+        raise LensError("unclosed quote in frontmatter list")
+    tail = "".join(cur).strip()
+    if tail:
+        items.append(_unquote(tail))
+    return items
+
+
 def parse_frontmatter(text: str) -> tuple[dict[str, str | list[str]], str]:
     """Split ``text`` into (frontmatter dict, body).
 
@@ -96,9 +126,7 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str | list[str]], str]:
             current_list_key = key
         elif value.startswith("[") and value.endswith("]"):
             inner = value[1:-1].strip()
-            if inner.endswith(","):
-                inner = inner[:-1].rstrip()
-            data[key] = [_unquote(v) for v in inner.split(",")] if inner else []
+            data[key] = _split_inline_list(inner) if inner else []
         else:
             data[key] = _unquote(value)
     body = "".join(lines[end + 1 :])
@@ -121,6 +149,8 @@ def validate_pattern(pattern: str) -> str | None:
     parts = pattern.split("/")
     if any(p == ".." for p in parts):
         return f"{pattern!r}: '..' is not allowed (a lens can never look outside its folder)"
+    if any(p == "." for p in parts):
+        return f"{pattern!r}: '.' path segments are not allowed (patterns are already relative to the lens folder)"
     if any(p == "" for p in parts[:-1]) or pattern.endswith("/"):
         return f"{pattern!r}: empty path segment"
     return None

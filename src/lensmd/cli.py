@@ -211,6 +211,10 @@ def gh_escape(s: str) -> str:
     return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
+def gh_escape_prop(s: str) -> str:
+    return gh_escape(s).replace(":", "%3A").replace(",", "%2C")
+
+
 # --------------------------------------------------------------------------- #
 # Commands
 # --------------------------------------------------------------------------- #
@@ -267,7 +271,7 @@ def cmd_lint(ctx: Ctx, args) -> int:
         if not l.scope_files(ctx.files):
             print(f"warning: {l.path}: scope matches no files")
         for f in symlink_escapes(ctx.root, l, ctx.files):
-            print(f"error: {l.path}: {f} is a symlink that resolves outside the lens folder")
+            print(f"error: {l.path}: {f} is a symlink that resolves outside the lens folder or scope")
             problems += 1
     if not problems:
         print(f"ok: {len(ctx.lenses)} lens(es)")
@@ -382,7 +386,8 @@ def cmd_check(ctx: Ctx, args) -> int:
         # Removing a lens always "passes"; make it impossible to miss.
         print(f"⚠️ {p}: lens DELETED in this change; its claims are no longer checked")
         if os.environ.get("GITHUB_ACTIONS") == "true":
-            print(f"::warning title=lens deleted::{p} was deleted; its claims are no longer checked")
+            msg = gh_escape(f"{p} was deleted; its claims are no longer checked")
+            print(f"::warning title=lens deleted::{msg}")
     if not resolved.items:
         print("no lenses affected — nothing to check")
         _write_reports(args, [])
@@ -563,11 +568,12 @@ def _print_result(r: Result, dt: float, verbose: bool) -> None:
             print(f"     suggestion: {f.suggestion}")
         if os.environ.get("GITHUB_ACTIONS") == "true":
             level = "error" if f.severity == "error" else "warning"
-            where = f"file={f.file}" if f.file else f"file={r.lens}"
+            where = f"file={gh_escape_prop(f.file)}" if f.file else f"file={gh_escape_prop(r.lens)}"
             if f.line:
                 where += f",line={f.line}"
+            title = gh_escape_prop(f"lens {f.kind}")
             msg = gh_escape(f"[{r.lens}] {f.claim}: {f.explanation}")
-            print(f"::{level} {where},title=lens {f.kind}::{msg}")
+            print(f"::{level} {where},title={title}::{msg}")
     if r.verdict == "error" and (verbose or os.environ.get("GITHUB_ACTIONS") == "true"):
         print("   raw agent output (tail):\n" + r.raw[-3000:])
 
