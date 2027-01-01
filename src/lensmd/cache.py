@@ -25,7 +25,7 @@ from typing import Any
 
 from . import git
 from .core import (CACHE_SUFFIX, JSON_BAD, META_DIR, NAME_PATTERN, PASS_SUFFIX, WITNESS_SUFFIX,
-                   int_or, opt_str, str_or)
+                   int_or, opt_str, str_or, validate_pattern)
 
 REMOTE_NS = "refs/lensmd/cache/"
 ORIGIN_NS = "refs/lensmd/origin/"
@@ -202,6 +202,11 @@ class Staleness:
     changed: tuple[str, ...] | None = None
 
 
+MAX_SEARCH_PATTERN_CHARS = 1000
+MAX_SEARCH_CONTEXT = 5
+SEARCH_TARGETS = ("scope", "diff_added")
+
+
 @dataclass(frozen=True)
 class Citation:
     file: str
@@ -213,17 +218,82 @@ class Citation:
 
 
 @dataclass(frozen=True)
+class SearchQuery:
+    pattern: str
+    regex: bool = True
+    case_sensitive: bool = True
+    glob: str | None = None
+    target: str = "scope"  # "scope" | "diff_added"
+    context: int = 0
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "pattern": self.pattern,
+            "regex": self.regex,
+            "case_sensitive": self.case_sensitive,
+            "glob": self.glob,
+            "target": self.target,
+            "context": self.context,
+        }
+
+
+@dataclass(frozen=True)
 class EvidenceItem:
     claim: str
     citations: tuple[Citation, ...]
     reasoning: str
+    searches: tuple[SearchQuery, ...] = ()
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "claim": self.claim,
             "citations": [c.to_json() for c in self.citations],
             "reasoning": self.reasoning,
         }
+        if self.searches:
+            out["searches"] = [s.to_json() for s in self.searches]
+        return out
+
+
+def _sanitize_search(raw: object) -> SearchQuery | None:
+    if isinstance(raw, SearchQuery):
+        pattern = raw.pattern
+        regex = raw.regex
+        case_sensitive = raw.case_sensitive
+        glob = raw.glob
+        target = raw.target
+        context = raw.context
+    elif isinstance(raw, dict):
+        pattern = raw.get("pattern")
+        regex = raw.get("regex", True)
+        case_sensitive = raw.get("case_sensitive", True)
+        glob = raw.get("glob")
+        target = raw.get("target", "scope")
+        context = raw.get("context", 0)
+    else:
+        return None
+    if not isinstance(pattern, str) or not pattern or len(pattern) > MAX_SEARCH_PATTERN_CHARS:
+        return None
+    if not isinstance(regex, bool) or not isinstance(case_sensitive, bool):
+        return None
+    if glob is not None:
+        if not isinstance(glob, str):
+            return None
+        glob = glob.strip() or None
+        if glob is not None and validate_pattern(glob) is not None:
+            return None
+    if not isinstance(target, str) or target not in SEARCH_TARGETS:
+        return None
+    if not isinstance(context, int) or isinstance(context, bool) or context < 0 or context > MAX_SEARCH_CONTEXT:
+        return None
+    return SearchQuery(
+        pattern=pattern,
+        regex=regex,
+        case_sensitive=case_sensitive,
+        glob=glob,
+        target=target,
+        context=context,
+    )
 
 
 def sanitize_evidence(raw_evidence: object) -> list[EvidenceItem] | None:
@@ -236,17 +306,23 @@ def sanitize_evidence(raw_evidence: object) -> list[EvidenceItem] | None:
             claim = item.claim
             reasoning = item.reasoning
             citations: object = item.citations
+            searches: object = item.searches
         elif isinstance(item, dict):
             claim = item.get("claim")
             reasoning = item.get("reasoning")
-            citations = item.get("citations")
+            citations = item.get("citations", ())
+            searches = item.get("searches", ())
         else:
             return None
         if not isinstance(claim, str) or not claim.strip():
             return None
         if not isinstance(reasoning, str) or not reasoning.strip():
             return None
-        if not isinstance(citations, (list, tuple)) or not citations:
+        if citations is None:
+            citations = ()
+        if searches is None:
+            searches = ()
+        if not isinstance(citations, (list, tuple)) or not isinstance(searches, (list, tuple)):
             return None
         clean_cites: list[Citation] = []
         for c in citations:
@@ -258,7 +334,8 @@ def sanitize_evidence(raw_evidence: object) -> list[EvidenceItem] | None:
                 e = c.get("end_line")
             else:
                 return None
-            if not isinstance(f, str) or not f or f.startswith("/") or "\\" in f or ".." in f.split("/"):
+            if (not isinstance(f, str) or not f or f.startswith("/") or "\\" in f
+                    or any(part in ("..", ".") for part in f.split("/"))):
                 return None
             if (not isinstance(s, int) or isinstance(s, bool)
                     or not isinstance(e, int) or isinstance(e, bool)):
@@ -266,8 +343,20 @@ def sanitize_evidence(raw_evidence: object) -> list[EvidenceItem] | None:
             if s < 1 or e < s:
                 return None
             clean_cites.append(Citation(file=f, start_line=s, end_line=e))
-        cleaned.append(EvidenceItem(claim=claim.strip(), citations=tuple(clean_cites),
-                                    reasoning=reasoning.strip()))
+        clean_searches: list[SearchQuery] = []
+        for sq in searches:
+            parsed = _sanitize_search(sq)
+            if parsed is None:
+                return None
+            clean_searches.append(parsed)
+        if not clean_cites and not clean_searches:
+            return None
+        cleaned.append(EvidenceItem(
+            claim=claim.strip(),
+            citations=tuple(clean_cites),
+            reasoning=reasoning.strip(),
+            searches=tuple(clean_searches),
+        ))
     return cleaned
 
 

@@ -68,15 +68,17 @@ lensmd is the thing that enforces lenses, so it gets one too.
   generic `cmd:` backend is the caller's responsibility and is documented as
   unsandboxed.
 - In witness-verification mode (`--verify-witness`), the harness first checks
-  that the witness matches the lens's content fingerprint and re-reads every
-  cited line range strictly from the lens's fingerprinted in-scope file list
+  that the witness matches the lens's content fingerprint, re-reads every cited
+  line range strictly from the lens's fingerprinted in-scope file list, and
+  executes any declared read-only witness searches (`scope` or `diff_added`) in
+  Python with no shell over that same fingerprinted in-scope file list
   (rejecting out-of-scope paths, the lens file itself, gitignored files,
-  `.git/*`, `..`, and symlink escapes) before calling the judge without tools
-  (`--tools ""` for Claude; `read_file(*)` also denied and
-  `--disable-slash-commands` for `agy`). Backends without a tool-free mode
-  (`codex`, `cmd:`), unparseable or unknown-verdict judge output, invalid
-  witnesses, or an `escalate` verdict fail closed by escalating to a full
-  agentic check.
+  `.git/*`, `.`, `..`, invalid globs/regexes, timeouts, and symlink escapes)
+  before calling the judge without tools (`--tools ""` for Claude;
+  `read_file(*)` also denied and `--disable-slash-commands` for `agy`).
+  Backends without a tool-free mode (`codex`, `cmd:`), unparseable or
+  unknown-verdict judge output, invalid witnesses, or an `escalate` verdict
+  fail closed by escalating to a full agentic check.
 - `lensmd check` writes into the working tree only the files named by
   `--report`/`--summary`. Its pass cache lives in the git directory and, per
   branch, in the hidden cache refs (never in any branch's tree); cached passes

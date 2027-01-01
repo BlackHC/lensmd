@@ -17,7 +17,7 @@ from . import __version__, cache as lcache, git
 from .backends import EFFORT_AGENTS, TOOL_FREE_AGENTS, detect_agent, format_usage, sum_usage
 from .cache import PassRecord, WitnessRecord, banner_commit, sanitize_evidence
 from .check import (Affected, HydratedWitness, Result, affected_lenses, build_prompt,
-                    build_witness_prompt, deleted_lenses, hydrate_witness, render_cache,
+                    build_witness_prompt, deleted_lenses, hydrate_witness, raw_diff, render_cache,
                     strip_banner, uncovered_changes, verify, verify_witness)
 from .core import (CACHE_SUFFIX, LENS_SUFFIX, NAME_RE, PASS_SUFFIX, WITNESS_SUFFIX, Lens,
                    LensError, find_lens_paths, fingerprint, int_or, load_lens, meta_path,
@@ -162,13 +162,21 @@ class Ctx:
                 return PassHit(record=rec, source=ref)
         return None
 
-    def find_witness(self, lens: Lens, fp: str, files: list[str] | None = None) -> WitnessHit | None:
+    def find_witness(self, lens: Lens, fp: str, files: list[str] | None = None, *,
+                     a: Affected | None = None, base: str | None = None,
+                     head: str | None = None, diff: str | None = None) -> WitnessHit | None:
         """Find a matching, repo-verified witness for ``lens`` at fingerprint ``fp``."""
         active_files = self.files if files is None else files
+        loaded_diff = diff
+        diff_computed = diff is not None
         for rec, ref in self.witness_entries_for(lens):
             if rec.fingerprint != fp:
                 continue
-            hydrated = hydrate_witness(self.root, lens, active_files, rec)
+            needs_diff = any(sq.target == "diff_added" for ev in rec.evidence for sq in ev.searches)
+            if needs_diff and not diff_computed:
+                loaded_diff = raw_diff(self.root, a, lens, base, head)
+                diff_computed = True
+            hydrated = hydrate_witness(self.root, lens, active_files, rec, diff=loaded_diff)
             if hydrated is not None:
                 return WitnessHit(witness=rec, hydrated=hydrated, ref=ref)
         return None
@@ -453,7 +461,8 @@ def cmd_check(ctx: Ctx, args) -> int:
             t0 = time.monotonic()
             wr: Result | None = None
             if cfg.verify_witness and not args.force:
-                found = ctx.find_witness(lens, fp, resolved.files)
+                found = ctx.find_witness(lens, fp, resolved.files,
+                                         a=a, base=resolved.base, head=resolved.head)
                 if found is not None:
                     wprompt = build_witness_prompt(
                         ctx.root, a, lens, resolved.files, resolved.base, resolved.head,

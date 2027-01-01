@@ -36,10 +36,24 @@ FINDING_ITEM_SCHEMA = {
     },
 }
 
+SEARCH_QUERY_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["pattern", "regex", "case_sensitive", "glob", "target", "context"],
+    "properties": {
+        "pattern": {"type": "string"},
+        "regex": {"type": "boolean"},
+        "case_sensitive": {"type": "boolean"},
+        "glob": {"type": ["string", "null"]},
+        "target": {"type": "string", "enum": ["scope", "diff_added"]},
+        "context": {"type": "integer"},
+    },
+}
+
 EVIDENCE_ITEM_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["claim", "citations", "reasoning"],
+    "required": ["claim", "citations", "searches", "reasoning"],
     "properties": {
         "claim": {"type": "string"},
         "citations": {
@@ -55,6 +69,7 @@ EVIDENCE_ITEM_SCHEMA = {
                 },
             },
         },
+        "searches": {"type": "array", "items": SEARCH_QUERY_SCHEMA},
         "reasoning": {"type": "string"},
     },
 }

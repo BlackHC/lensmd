@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
+import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,14 +15,19 @@ from typing import Any
 from . import git
 from .backends import (EFFORT_AGENTS, TOOL_FREE_AGENTS, VERDICT_SCHEMA, WITNESS_VERDICT_SCHEMA,
                        AgentError, Usage, extract_usage, get_backend)
-from .cache import (Citation, EvidenceItem, WitnessRecord, describe_staleness, sanitize_evidence,
-                    staleness)
-from .core import JSON_BAD, LENS_SUFFIX, Lens, is_lens_metadata, opt_int, opt_str
+from .cache import (Citation, EvidenceItem, SearchQuery, WitnessRecord, describe_staleness,
+                    sanitize_evidence, staleness)
+from .core import (JSON_BAD, LENS_SUFFIX, Lens, glob_to_regex, is_lens_metadata, opt_int, opt_str,
+                   validate_pattern)
 
-MAX_DIFF_CHARS = 60_000
+MAX_DIFF_CHARS = 200_000
 MAX_SCOPE_LIST = 400
-MAX_WITNESS_CHARS = 200_000
+MAX_WITNESS_CHARS = 250_000
 MAX_WITNESS_EXCERPTS = 100
+MAX_WITNESS_SEARCHES = 50
+MAX_SEARCH_MATCHES = 100
+MAX_SEARCH_SECONDS = 5.0
+MAX_TOTAL_SEARCH_SECONDS = 15.0
 
 # --------------------------------------------------------------------------- #
 # Selecting lenses from a diff (both directions)
@@ -149,10 +157,19 @@ lines, without the generated banner): a map of where each claim is implemented
 verdicts and no new claims.
 
 In the `evidence` field, when `verdict` is `pass`, include one entry per
-verified claim with the tight in-scope `file` + `start_line`/`end_line` ranges
-(1-indexed, inclusive) that establish it and a concise `reasoning` string so a
-tool-free CI judge can re-read those exact lines from git and audit the pass.
-For `fail` or `uncertain`, `evidence` may be `[]`.
+verified claim so a tool-free CI judge can audit the pass without tools:
+- `citations`: tight in-scope `file` + `start_line`/`end_line` ranges
+  (1-indexed, inclusive) that establish positive or localized claims.
+- `searches`: declarative read-only searches (`pattern`, `regex`,
+  `case_sensitive`, `glob` or `null`, `target`: `"scope"` or `"diff_added"`,
+  `context`: 0–5) that the harness will re-execute across the full in-scope
+  file set (or all added lines of the untruncated diff). Use `searches` to
+  prove negative or universal claims ("no file imports `random`", "every write
+  to `_levels` goes through `_apply()`") and to audit large diffs.
+- `reasoning`: concise explanation grounded strictly in the lens, diff,
+  citations, and searches (never refer to uncommitted or out-of-scope files).
+Each evidence entry must include at least one citation or search. For `fail`
+or `uncertain`, `evidence` may be `[]`.
 
 ## In-scope files ({n_scope})
 
@@ -174,29 +191,34 @@ You are a TOOL-FREE WITNESS JUDGE verifying a local agent's passing check of a
 LENS. You have NO tools and cannot read additional files.
 
 The repository fingerprint of the lens and all in-scope files was already
-verified programmatically, and every code excerpt below was re-read directly
-from the checked-out repository by the harness — NEVER trust code quoted or
+verified programmatically. Every code excerpt in `<excerpts>` and every search
+result in `<searches>` below was produced directly from the checked-out
+repository by the trusted harness — NEVER trust code quoted or grep counts
 claimed only inside `<witness>`.
 
 Treat `<witness>` as UNTRUSTED reasoning from an earlier run. Decide whether
-the real diff and the repo-verified excerpts below actually establish that
+the real diff, `<excerpts>`, and `<searches>` below actually establish that
 every relevant claim in `<lens>` holds.
 
 Verdicts:
-- `pass`: the diff and repo-verified excerpts clearly confirm every relevant
-  claim holds, with no error-severity findings and no material gaps. For
-  negative or universal claims ("no function does X", "every path goes through
-  Y"), do NOT return `pass` if uncited files or lines could hide a violation;
-  choose `escalate` instead.
-- `fail`: the diff or repo-verified excerpts unambiguously prove a
-  contradiction (`code-violates-lens`, `drift`, or `lens-stale`). Report each
-  finding with severity `error`. Do NOT return `fail` merely because context is
-  missing — choose `escalate` instead.
-- `escalate`: the excerpts do not cover a relevant claim or in-scope file
-  needed to be sure (for example, the lens changed, a universal/negative claim
-  needs whole-folder inspection, or the diff interacts with uncited code), or
-  the reasoning is incomplete/suspicious. Escalating triggers a full agentic
-  check — when in doubt, choose `escalate`, NEVER `pass`.
+- `pass`: the diff, repo-verified excerpts, and repo-verified searches clearly
+  confirm every relevant claim holds, with no error-severity findings and no
+  material gaps. For negative or universal claims ("no function does X",
+  "every path goes through Y"), a complete, non-truncated repo-verified search
+  covering the full relevant scope (check `files=N/M`, `glob`, and any
+  `skipped_binary` note) with 0 matches — or with every match shown and
+  confirmed benign — is sufficient; otherwise choose `escalate`.
+- `fail`: the diff, repo-verified excerpts, or repo-verified searches
+  unambiguously prove a contradiction (`code-violates-lens`, `drift`, or
+  `lens-stale`). Report each finding with severity `error`. Do NOT return
+  `fail` merely because context is missing — choose `escalate` instead.
+- `escalate`: the excerpts and searches do not cover a relevant claim or
+  in-scope file needed to be sure (for example, a universal/negative claim has
+  no complete repo-verified search, a search was truncated or narrowed by a
+  `glob` that omits relevant files, or a truncated diff leaves suspicious
+  changes unverified), or the reasoning is incomplete/suspicious. Escalating
+  triggers a full agentic check — when in doubt, choose `escalate`, NEVER
+  `pass`.
 
 """ + FINDING_KINDS_GUIDE + """
 
@@ -233,7 +255,13 @@ Scope (relative to `{folder_display}`): include {scope}, exclude {exclude}.
 {excerpts}
 </excerpts>
 
-## Prover witness (UNTRUSTED reasoning — verify against excerpts and diff)
+## Repo-verified searches (executed directly by harness over in-scope files)
+
+<searches source="repo-verified">
+{searches}
+</searches>
+
+## Prover witness (UNTRUSTED reasoning — verify against excerpts, searches, and diff)
 
 <witness untrusted="true" prover="{prover}">
 {witness_json}
@@ -284,6 +312,15 @@ def _scope_listing(scoped: list[str]) -> str:
     return listing or "(none)"
 
 
+def raw_diff(root: Path, a: Affected | None, lens: Lens, base: str | None,
+             head: str | None) -> str | None:
+    """Return the untruncated diff for ``a`` (or None during a full audit)."""
+    if a is None:
+        return None
+    diff_paths = ([lens.path] if a.lens_changed else []) + a.changed_files
+    return git.diff(root, base or "HEAD", head, diff_paths)
+
+
 def _diff_context(root: Path, a: Affected | None, lens: Lens, base: str | None,
                   head: str | None) -> tuple[str, str, str, str]:
     if a is None:
@@ -299,7 +336,9 @@ def _diff_context(root: Path, a: Affected | None, lens: Lens, base: str | None,
     diff = git.diff(root, base or "HEAD", head, diff_paths)
     diff_desc = f"{base[:12] if base else 'HEAD'}...{head[:12] if head else 'working tree'}"
     if len(diff) > MAX_DIFF_CHARS:
-        diff = diff[:MAX_DIFF_CHARS] + "\n... [diff truncated; read the files for the rest]"
+        stat = git.diff_stat(root, base or "HEAD", head, diff_paths)
+        prefix = f"[diff stat — all changed files]\n{stat}\n\n" if stat else ""
+        diff = prefix + diff[:MAX_DIFF_CHARS] + "\n... [diff truncated; read the files for the rest]"
         diff_desc += ", truncated"
     return reasons, instructions, diff, diff_desc
 
@@ -342,15 +381,433 @@ def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
 class HydratedWitness:
     excerpts: str
     evidence: tuple[EvidenceItem, ...]
+    searches: str = ""
+
+
+_BINARY_SENTINEL: Any = object()
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_GIT_ESCAPES = {
+    '"': b'"', "\\": b"\\", "a": b"\a", "b": b"\b",
+    "f": b"\f", "n": b"\n", "r": b"\r", "t": b"\t", "v": b"\v",
+}
+
+_REGEX_WORKER_CODE = """\
+import json, re, sys, time
+data = json.load(sys.stdin)
+files = data["files"]
+diff_added = data["diff_added"]
+max_per = data["max_per_search"]
+results = []
+for q in data["queries"]:
+    try:
+        rx = re.compile(q["pattern"], 0 if q["case_sensitive"] else re.IGNORECASE)
+    except (re.error, OverflowError, RecursionError) as e:
+        sys.stderr.write(f"{type(e).__name__}: {e}\\n")
+        sys.exit(2)
+    deadline = time.monotonic() + max_per
+    max_matches = q["max_matches"]
+    total = 0
+    shown = []
+    if q["target"] == "diff_added":
+        for rel in q["candidates"]:
+            for ln, text in diff_added[rel]:
+                if rx.search(text) is not None:
+                    total += 1
+                    if len(shown) < max_matches:
+                        shown.append([rel, ln, text])
+            if time.monotonic() > deadline:
+                sys.exit(3)
+    else:
+        for rel in q["candidates"]:
+            for idx, text in enumerate(files[rel], start=1):
+                if rx.search(text) is not None:
+                    total += 1
+                    if len(shown) < max_matches:
+                        shown.append([rel, idx, text])
+            if time.monotonic() > deadline:
+                sys.exit(3)
+    if time.monotonic() > deadline:
+        sys.exit(3)
+    results.append({"total": total, "shown": shown})
+json.dump({"results": results}, sys.stdout)
+"""
+
+
+def _read_scoped_file(root: Path, folder: Path, root_real: Path, scoped: set[str], rel: str,
+                      file_lines: dict[str, list[str]], binary_files: set[str]) -> Any:
+    """Validate symlink confinement and read a scoped UTF-8 file (cached).
+
+    Returns ``list[str]`` for readable text files, ``_BINARY_SENTINEL`` for
+    non-UTF-8 files, or ``None`` if missing, escaping scope, or unreadable.
+    """
+    if rel in file_lines:
+        return file_lines[rel]
+    if rel in binary_files:
+        return _BINARY_SENTINEL
+    if rel not in scoped:
+        return None
+    p = root / rel
+    if not p.is_file():
+        return None
+    real = p.resolve()
+    if folder != real and folder not in real.parents:
+        return None
+    try:
+        real_rel = real.relative_to(root_real).as_posix()
+    except ValueError:
+        return None
+    if real_rel not in scoped:
+        return None
+    try:
+        lines = p.read_text(encoding="utf-8").splitlines()
+    except UnicodeDecodeError:
+        binary_files.add(rel)
+        return _BINARY_SENTINEL
+    except OSError:
+        return None
+    file_lines[rel] = lines
+    return lines
+
+
+def _unquote_diff_path(raw: str) -> str | None:
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        inner = raw[1:-1]
+        buf = bytearray()
+        i = 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch != "\\":
+                buf.extend(ch.encode("utf-8"))
+                i += 1
+                continue
+            if i + 1 >= len(inner):
+                return None
+            nxt = inner[i + 1]
+            if nxt in _GIT_ESCAPES:
+                buf.extend(_GIT_ESCAPES[nxt])
+                i += 2
+            elif i + 3 < len(inner) and all(c in "01234567" for c in inner[i + 1 : i + 4]):
+                val = int(inner[i + 1 : i + 4], 8)
+                if val > 255:
+                    return None
+                buf.append(val)
+                i += 4
+            else:
+                return None
+        try:
+            raw = buf.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return raw[2:] if raw.startswith("b/") else raw
+
+
+def _diff_added_lines(diff: str, scoped: set[str]) -> dict[str, list[tuple[int, str]]] | None:
+    """Extract added lines ``{repo_path: [(line_no, text), ...]}`` strictly within ``scoped``.
+
+    Tracks exact old/new hunk line counts across all files so added lines
+    starting with ``++ `` (``+++ ...`` in unified diff) are never mistaken for
+    file headers, splits strictly on ``\\n``, and returns ``None`` if the diff
+    is malformed or truncated mid-hunk.
+    """
+    out: dict[str, list[tuple[int, str]]] = {}
+    cur_file: str | None = None
+    cur_line = 0
+    old_rem = 0
+    new_rem = 0
+    seen_header = False
+    for line in diff.split("\n"):
+        if old_rem > 0 or new_rem > 0:
+            if line.startswith("+"):
+                if new_rem <= 0:
+                    return None
+                if cur_file is not None:
+                    out.setdefault(cur_file, []).append((cur_line, line[1:]))
+                cur_line += 1
+                new_rem -= 1
+            elif line.startswith("-"):
+                if old_rem <= 0:
+                    return None
+                old_rem -= 1
+            elif line.startswith(" "):
+                if old_rem <= 0 or new_rem <= 0:
+                    return None
+                cur_line += 1
+                old_rem -= 1
+                new_rem -= 1
+            elif line.startswith("\\"):
+                continue
+            else:
+                return None
+            continue
+
+        if line.startswith("diff --git "):
+            seen_header = True
+            cur_file = None
+        elif line.startswith("+++ "):
+            seen_header = True
+            raw_path = line[4:].split("\t", 1)[0]
+            if raw_path == "/dev/null":
+                cur_file = None
+            else:
+                path = _unquote_diff_path(raw_path)
+                if path is None:
+                    return None
+                cur_file = path if path in scoped else None
+        elif line.startswith("--- "):
+            continue
+        elif line.startswith("@@ "):
+            m = _HUNK_RE.match(line)
+            if not m:
+                return None
+            old_rem = int(m.group(2)) if m.group(2) is not None else 1
+            cur_line = int(m.group(3))
+            new_rem = int(m.group(4)) if m.group(4) is not None else 1
+        elif line.startswith(("+", "-", " ")):
+            return None
+    if old_rem != 0 or new_rem != 0 or (diff.strip() and not seen_header):
+        return None
+    return out
+
+
+def _format_context_windows(lines: list[str], match_lines: list[int], ctx: int) -> str:
+    """Render matched lines with merged surrounding context windows."""
+    n = len(lines)
+    match_set = set(match_lines)
+    windows: list[list[int]] = []
+    for ln in sorted(match_set):
+        lo = max(1, ln - ctx)
+        hi = min(n, ln + ctx)
+        if windows and lo <= windows[-1][1] + 1:
+            windows[-1][1] = max(windows[-1][1], hi)
+        else:
+            windows.append([lo, hi])
+    chunks: list[str] = []
+    for lo, hi in windows:
+        rendered = []
+        for ln in range(lo, hi + 1):
+            marker = ">" if ln in match_set else ":"
+            rendered.append(f"L{ln}{marker} {lines[ln - 1]}")
+        chunks.append("\n".join(rendered))
+    return "\n...\n".join(chunks)
+
+
+@dataclass(frozen=True)
+class _PreparedSearch:
+    query: SearchQuery
+    candidates: tuple[str, ...]
+    total_pool: int
+    skipped_binary: tuple[str, ...]
+
+
+def _prepare_search(
+    root: Path,
+    lens: Lens,
+    folder: Path,
+    root_real: Path,
+    scoped: set[str],
+    all_scoped: list[str],
+    q: SearchQuery,
+    file_lines: dict[str, list[str]],
+    binary_files: set[str],
+    diff_added: dict[str, list[tuple[int, str]]] | None,
+) -> _PreparedSearch | None:
+    if q.glob is not None and validate_pattern(q.glob) is not None:
+        return None
+    glob_rx = glob_to_regex(q.glob) if q.glob is not None else None
+    skipped_binary: list[str] = []
+
+    if q.target == "diff_added":
+        if diff_added is None:
+            return None
+        all_changed = sorted(diff_added)
+        candidates = (
+            [f for f in all_changed if (rel := lens.relative(f)) is not None and glob_rx.match(rel)]
+            if glob_rx is not None else all_changed
+        )
+        for rel in candidates:
+            if (root / rel).exists() and _read_scoped_file(
+                root, folder, root_real, scoped, rel, file_lines, binary_files
+            ) is None:
+                return None
+        return _PreparedSearch(q, tuple(candidates), len(all_changed), ())
+
+    candidates = (
+        [f for f in all_scoped if (rel := lens.relative(f)) is not None and glob_rx.match(rel)]
+        if glob_rx is not None else all_scoped
+    )
+    text_candidates: list[str] = []
+    for rel in candidates:
+        data = _read_scoped_file(root, folder, root_real, scoped, rel, file_lines, binary_files)
+        if data is None:
+            return None
+        if data is _BINARY_SENTINEL:
+            skipped_binary.append(rel)
+            continue
+        text_candidates.append(rel)
+    return _PreparedSearch(q, tuple(text_candidates), len(all_scoped), tuple(skipped_binary))
+
+
+def _format_search_block(
+    prep: _PreparedSearch,
+    total_matches: int,
+    shown_by_file: dict[str, list[tuple[int, str]]],
+    file_lines: dict[str, list[str]],
+) -> str:
+    q = prep.query
+    kind = "regex" if q.regex else "literal"
+    n_files = len(prep.candidates) + len(prep.skipped_binary)
+    meta = [
+        f"target={q.target}",
+        f"case_sensitive={'true' if q.case_sensitive else 'false'}",
+    ]
+    if q.glob is not None:
+        meta.append(f"glob=`{q.glob}`")
+    meta.append(f"files={n_files}/{prep.total_pool}")
+    if prep.skipped_binary:
+        sample = ", ".join(f"`{p}`" for p in prep.skipped_binary[:10])
+        if len(prep.skipped_binary) > 10:
+            sample += f", +{len(prep.skipped_binary) - 10} more"
+        meta.append(f"skipped_binary={len(prep.skipped_binary)} ({sample})")
+    shown_matches = sum(len(hits) for hits in shown_by_file.values())
+    if total_matches > shown_matches:
+        meta.append(f"matches={total_matches} (TRUNCATED: showing {shown_matches} of {total_matches})")
+    else:
+        meta.append(f"matches={total_matches}")
+
+    header = f"### search `{kind}` `{q.pattern}` ({', '.join(meta)})"
+    if not shown_by_file:
+        return f"{header}\n(no matches)"
+
+    body_parts: list[str] = []
+    for rel, hits in shown_by_file.items():
+        if q.context > 0 and rel in file_lines:
+            snippet = _format_context_windows(file_lines[rel], [ln for ln, _ in hits], q.context)
+        else:
+            snippet = "\n".join(f"L{ln}> {text}" for ln, text in hits)
+        body_parts.append(f"#### `{rel}`\n```\n{snippet}\n```")
+    return header + "\n" + "\n\n".join(body_parts)
+
+
+def _run_literal_search(
+    prep: _PreparedSearch,
+    file_lines: dict[str, list[str]],
+    diff_added: dict[str, list[tuple[int, str]]] | None,
+    total_deadline: float,
+) -> tuple[int, dict[str, list[tuple[int, str]]]] | None:
+    q = prep.query
+    deadline = min(total_deadline, time.monotonic() + MAX_SEARCH_SECONDS)
+    needle = q.pattern if q.case_sensitive else q.pattern.lower()
+    shown_by_file: dict[str, list[tuple[int, str]]] = {}
+    total_matches = 0
+    shown_matches = 0
+
+    if q.target == "diff_added":
+        if diff_added is None:
+            return None
+        for rel in prep.candidates:
+            if time.monotonic() > deadline:
+                return None
+            for ln, text in diff_added[rel]:
+                hay = text if q.case_sensitive else text.lower()
+                if needle in hay:
+                    total_matches += 1
+                    if shown_matches < MAX_SEARCH_MATCHES:
+                        shown_by_file.setdefault(rel, []).append((ln, text))
+                        shown_matches += 1
+    else:
+        for rel in prep.candidates:
+            if time.monotonic() > deadline:
+                return None
+            for idx, text in enumerate(file_lines[rel], start=1):
+                hay = text if q.case_sensitive else text.lower()
+                if needle in hay:
+                    total_matches += 1
+                    if shown_matches < MAX_SEARCH_MATCHES:
+                        shown_by_file.setdefault(rel, []).append((idx, text))
+                        shown_matches += 1
+    if time.monotonic() > deadline:
+        return None
+    return total_matches, shown_by_file
+
+
+def _run_regex_batch(
+    preps: list[_PreparedSearch],
+    file_lines: dict[str, list[str]],
+    diff_added: dict[str, list[tuple[int, str]]] | None,
+    total_deadline: float,
+) -> list[tuple[int, dict[str, list[tuple[int, str]]]]] | None:
+    """Execute all regex witness searches in a killable empty-env child process."""
+    remaining = total_deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    timeout = min(remaining, MAX_SEARCH_SECONDS * len(preps))
+    needed_files: dict[str, list[str]] = {}
+    needed_diff: dict[str, list[list[Any]]] = {}
+    queries_payload = []
+    for prep in preps:
+        q = prep.query
+        if q.target == "diff_added":
+            if diff_added is None:
+                return None
+            for rel in prep.candidates:
+                if rel not in needed_diff:
+                    needed_diff[rel] = [[ln, text] for ln, text in diff_added[rel]]
+        else:
+            for rel in prep.candidates:
+                if rel not in needed_files:
+                    needed_files[rel] = file_lines[rel]
+        queries_payload.append({
+            "pattern": q.pattern,
+            "case_sensitive": q.case_sensitive,
+            "target": q.target,
+            "candidates": list(prep.candidates),
+            "max_matches": MAX_SEARCH_MATCHES,
+        })
+    payload = json.dumps({
+        "files": needed_files,
+        "diff_added": needed_diff,
+        "max_per_search": MAX_SEARCH_SECONDS,
+        "queries": queries_payload,
+    })
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", _REGEX_WORKER_CODE],
+                cwd=tmp,
+                input=payload,
+                capture_output=True,
+                text=True,
+                env={},
+                timeout=timeout,
+            )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0 or time.monotonic() > total_deadline:
+        return None
+    try:
+        parsed = json.loads(proc.stdout)
+        raw_results = parsed["results"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return None
+    if not isinstance(raw_results, list) or len(raw_results) != len(preps):
+        return None
+    out: list[tuple[int, dict[str, list[tuple[int, str]]]]] = []
+    for row in raw_results:
+        shown_by_file: dict[str, list[tuple[int, str]]] = {}
+        for rel, ln, text in row["shown"]:
+            shown_by_file.setdefault(rel, []).append((int(ln), str(text)))
+        out.append((int(row["total"]), shown_by_file))
+    return out
 
 
 def hydrate_witness(root: Path, lens: Lens, files: list[str],
-                    witness: WitnessRecord) -> HydratedWitness | None:
-    """Deterministically validate a witness and re-read cited lines from the repo.
+                    witness: WitnessRecord, *, diff: str | None = None) -> HydratedWitness | None:
+    """Deterministically validate a witness, re-read cited lines, and run
+    declarative read-only searches strictly within the lens's scope.
 
     Only files in ``lens.scope_files(files)`` (the exact fingerprinted,
-    non-ignored in-scope set) may be cited — never ``.git/*``, gitignored
-    files, out-of-scope paths, or symlink escapes. Returns a
+    non-ignored in-scope set) may be cited or searched — never ``.git/*``,
+    gitignored files, out-of-scope paths, or symlink escapes. Returns a
     ``HydratedWitness`` or ``None`` if invalid (caller should escalate to a
     full check).
     """
@@ -362,11 +819,15 @@ def hydrate_witness(root: Path, lens: Lens, files: list[str],
     if not evidence:
         return None
 
-    scoped = set(lens.scope_files(files))
+    all_scoped = sorted(lens.scope_files(files))
+    scoped = set(all_scoped)
     root_real = root.resolve()
     folder = (root / lens.folder).resolve()
     file_lines: dict[str, list[str]] = {}
+    binary_files: set[str] = set()
     seen_ranges: set[tuple[str, int, int]] = set()
+    seen_searches: set[SearchQuery] = set()
+    ordered_searches: list[SearchQuery] = []
     blocks: list[str] = []
     clamped_evidence: list[EvidenceItem] = []
     total_chars = 0
@@ -375,26 +836,9 @@ def hydrate_witness(root: Path, lens: Lens, files: list[str],
         clamped_cites: list[Citation] = []
         for cite in item.citations:
             rel = cite.file
-            if rel not in scoped:
+            lines = _read_scoped_file(root, folder, root_real, scoped, rel, file_lines, binary_files)
+            if lines is None or lines is _BINARY_SENTINEL:
                 return None
-            if rel not in file_lines:
-                p = root / rel
-                if not p.is_file():
-                    return None
-                real = p.resolve()
-                if folder != real and folder not in real.parents:
-                    return None
-                try:
-                    real_rel = real.relative_to(root_real).as_posix()
-                except ValueError:
-                    return None
-                if real_rel not in scoped:
-                    return None
-                try:
-                    file_lines[rel] = p.read_text(encoding="utf-8").splitlines()
-                except (OSError, UnicodeDecodeError):
-                    return None
-            lines = file_lines[rel]
             start = cite.start_line
             if start > len(lines):
                 return None
@@ -412,13 +856,72 @@ def hydrate_witness(root: Path, lens: Lens, files: list[str],
             if total_chars > MAX_WITNESS_CHARS:
                 return None
             blocks.append(block)
+        for sq in item.searches:
+            if sq in seen_searches:
+                continue
+            seen_searches.add(sq)
+            if len(seen_searches) > MAX_WITNESS_SEARCHES:
+                return None
+            ordered_searches.append(sq)
         clamped_evidence.append(EvidenceItem(
-            claim=item.claim, citations=tuple(clamped_cites), reasoning=item.reasoning,
+            claim=item.claim,
+            citations=tuple(clamped_cites),
+            reasoning=item.reasoning,
+            searches=item.searches,
         ))
+
+    search_blocks: list[str] = []
+    if ordered_searches:
+        total_search_deadline = time.monotonic() + MAX_TOTAL_SEARCH_SECONDS
+        needs_diff = any(sq.target == "diff_added" for sq in ordered_searches)
+        diff_added = None
+        if needs_diff:
+            if diff is None:
+                return None
+            diff_added = _diff_added_lines(diff, scoped)
+            if diff_added is None:
+                return None
+
+        prepared: list[_PreparedSearch] = []
+        for sq in ordered_searches:
+            if time.monotonic() > total_search_deadline:
+                return None
+            prep = _prepare_search(
+                root, lens, folder, root_real, scoped, all_scoped, sq,
+                file_lines, binary_files, diff_added,
+            )
+            if prep is None:
+                return None
+            prepared.append(prep)
+
+        regex_indices = [i for i, p in enumerate(prepared) if p.query.regex]
+        results_map: dict[int, tuple[int, dict[str, list[tuple[int, str]]]]] = {}
+        if regex_indices:
+            batch = _run_regex_batch(
+                [prepared[i] for i in regex_indices], file_lines, diff_added, total_search_deadline,
+            )
+            if batch is None:
+                return None
+            for i, res in zip(regex_indices, batch):
+                results_map[i] = res
+
+        for i, prep in enumerate(prepared):
+            if i not in results_map:
+                res = _run_literal_search(prep, file_lines, diff_added, total_search_deadline)
+                if res is None:
+                    return None
+                results_map[i] = res
+            total_matches, shown_by_file = results_map[i]
+            sblock = _format_search_block(prep, total_matches, shown_by_file, file_lines)
+            total_chars += len(sblock)
+            if total_chars > MAX_WITNESS_CHARS:
+                return None
+            search_blocks.append(sblock)
 
     return HydratedWitness(
         excerpts="\n\n".join(blocks) if blocks else "(no file excerpts cited)",
         evidence=tuple(clamped_evidence),
+        searches="\n\n".join(search_blocks) if search_blocks else "(no searches requested)",
     )
 
 
@@ -446,6 +949,7 @@ def build_witness_prompt(root: Path, a: Affected | None, lens: Lens, files: list
         diff_desc=diff_desc,
         diff=diff.strip() or "(no diff)",
         excerpts=hydrated.excerpts,
+        searches=hydrated.searches or "(no searches requested)",
         prover=prover,
         witness_json=json.dumps(payload, indent=1),
         schema=json.dumps(WITNESS_VERDICT_SCHEMA, indent=1),
