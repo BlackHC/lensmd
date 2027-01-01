@@ -159,12 +159,16 @@ skipped (`--force` re-checks them). Neither file is ever committed to any
 branch's tree, so a PR cannot forge a pass by editing files in the repository.
 
 When a passing check also returns structured `evidence` (claim → cited
-in-scope `file:start_line-end_line` ranges + reasoning), `lensmd check` saves
+in-scope `file:start_line-end_line` ranges and/or declarative read-only
+`searches` over `scope` or `diff_added` + reasoning), `lensmd check` saves
 `<folder>/.lenses/<name>.witness.json` alongside `.pass.json`. With
 `--verify-witness`, CI does not skip on locally pushed pass receipts; instead
-it checks the SHA-256 fingerprint, re-reads every cited line range directly
-from the PR checkout (rejecting out-of-scope paths and symlink escapes), and
-runs a single-shot, tool-free judge (`--judge-model` / `$LENS_JUDGE_MODEL`)
-returning `pass`, `fail`, or `escalate` (which automatically falls back to a
-full agentic check). Once CI verifies a witness, its CI-origin pass receipt
-lets subsequent pushes on unchanged lenses skip with zero tokens.
+it checks the SHA-256 fingerprint, re-reads every cited line range and runs
+every declared search directly in Python (no shell) over the PR checkout's
+fingerprinted in-scope file set (rejecting out-of-scope paths, invalid
+globs/regexes, and symlink escapes, and disclosing any skipped binary files or
+match truncation), and runs a single-shot, tool-free judge (`--judge-model` /
+`$LENS_JUDGE_MODEL`) returning `pass`, `fail`, or `escalate` (which
+automatically falls back to a full agentic check). Once CI verifies a witness,
+its CI-origin pass receipt lets subsequent pushes on unchanged lenses skip
+with zero tokens.

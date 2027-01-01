@@ -102,9 +102,11 @@ built-in levers to keep CI fast and predictable:
   ```
 
   CI checks the SHA-256 content fingerprint programmatically, re-reads every
-  cited `file:start-end` range directly from the PR checkout (never trusting
-  quoted code inside the witness), and sends `{lens, real diff, repo-verified
-  excerpts, untrusted witness reasoning}` to a single-shot **tool-free** judge
+  cited `file:start-end` range and re-executes every declared read-only search
+  (`scope` or `diff_added`, in pure Python with no shell) directly against the
+  PR checkout (never trusting quoted code or grep claims inside the witness),
+  and sends `{lens, real diff, repo-verified excerpts, repo-verified searches,
+  untrusted witness reasoning}` to a single-shot **tool-free** judge
   (`--tools ""` on Claude; `read_file(*)` denied + `--disable-slash-commands`
   on `agy`). If the witness is missing, stale, or incomplete, the judge returns
   `escalate` and CI automatically falls back to a full agentic check. Once CI

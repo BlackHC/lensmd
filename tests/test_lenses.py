@@ -12,8 +12,8 @@ from lensmd import check as lcheck
 from lensmd import cli, git
 from lensmd.backends import extract_json
 from lensmd.check import affected_lenses, build_prompt, to_result
-from lensmd.core import (LensError, glob_to_regex, meta_path, parse_frontmatter, parse_lens,
-                         symlink_escapes, validate_pattern)
+from lensmd.core import (LensError, fingerprint, glob_to_regex, meta_path, parse_frontmatter,
+                         parse_lens, symlink_escapes, validate_pattern)
 
 
 @pytest.fixture(autouse=True)
@@ -1991,4 +1991,245 @@ def test_backends_fail_closed_and_gh_annotation_escaping(tmp_path, capsys, monke
         obj, raw = lbackends.run_command("my-agent")(tmp_path, "P", "my-model", 60)
         assert obj is None and "fail" in raw
         assert seen_cmd_env["env"]["LENS_MODEL"] == "my-model"
+
+
+def test_witness_search_sanitization_and_schema():
+    # Search-only evidence item is valid; legacy citation-only item stays valid
+    ev_search = lcache.sanitize_evidence([{
+        "claim": "no global random",
+        "citations": [],
+        "searches": [{"pattern": r"(?<!self\.)\brandom\b", "regex": True, "case_sensitive": True,
+                      "glob": "*.py", "target": "scope", "context": 2}],
+        "reasoning": "regex across all python files finds zero global random calls",
+    }])
+    assert ev_search is not None and len(ev_search) == 1
+    assert ev_search[0].citations == () and len(ev_search[0].searches) == 1
+    assert ev_search[0].searches[0].glob == "*.py"
+    assert "searches" in ev_search[0].to_json()
+
+    # Empty citations AND empty searches -> rejected
+    assert lcache.sanitize_evidence([{
+        "claim": "c", "citations": [], "searches": [], "reasoning": "r",
+    }]) is None
+    # Invalid glob escaping folder, invalid target, negative/excess context, or overlong pattern -> rejected
+    for bad_search in (
+        {"pattern": "x", "glob": "../other.py"},
+        {"pattern": "x", "glob": "./*.py"},
+        {"pattern": "x", "target": "shell"},
+        {"pattern": "x", "context": -1},
+        {"pattern": "x", "context": 99},
+        {"pattern": ""},
+        {"pattern": "a" * (lcache.MAX_SEARCH_PATTERN_CHARS + 1)},
+    ):
+        assert lcache.sanitize_evidence([{
+            "claim": "c", "citations": [], "searches": [bad_search], "reasoning": "r",
+        }]) is None
+
+
+def test_hydrate_witness_scope_searches_context_binary_truncation_and_escapes(repo, monkeypatch):
+    (repo / "pkg/api.py").write_text("import math\n\ndef compute(self):\n    return self.random() + 1\n")
+    (repo / "pkg/helper.py").write_text("def tick():\n    # wall clock note\n    return 42\n")
+    (repo / "pkg/blob.bin").write_bytes(b"\x80\xff\x00\x01")
+    (repo / "outside.py").write_text("import random\nrandom.random()\n")
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "commit", "-qm", "add multi-file scope")
+
+    files = git.list_files(repo)
+    lens = parse_lens("pkg/api.lens.md", (repo / "pkg/api.lens.md").read_text())
+    fp = fingerprint(repo, lens, files)
+
+    def make_w(*searches):
+        return lcache.WitnessRecord(
+            lens=lens.path, fingerprint=fp, verdict="pass", agent="claude",
+            summary="verified",
+            evidence=(lcache.EvidenceItem("claim", (), "reasoning", searches=tuple(searches)),),
+        )
+
+    # 1. Lookaround regex proves 0 matches across full scope while disclosing binary file
+    scoped_files = lens.scope_files(files)
+    py_count = sum(1 for f in scoped_files if "/" not in (lens.relative(f) or "") and f.endswith(".py"))
+    w_zero = make_w(lcache.SearchQuery(pattern=r"(?<!self\.)\brandom\b", regex=True, context=1))
+    h_zero = lcheck.hydrate_witness(repo, lens, files, w_zero)
+    assert h_zero is not None
+    assert f"files={len(scoped_files)}/{len(scoped_files)}" in h_zero.searches
+    assert "skipped_binary=1 (`pkg/blob.bin`)" in h_zero.searches
+    assert "matches=0" in h_zero.searches
+    assert "(no matches)" in h_zero.searches
+    assert "outside.py" not in h_zero.searches
+
+    # 2. Literal case-insensitive search with glob narrowing and context windows
+    w_lit = make_w(lcache.SearchQuery(
+        pattern="WALL CLOCK", regex=False, case_sensitive=False, glob="*.py", context=1,
+    ))
+    h_lit = lcheck.hydrate_witness(repo, lens, files, w_lit)
+    assert h_lit is not None
+    assert "glob=`*.py`" in h_lit.searches
+    assert f"files={py_count}/{len(scoped_files)}" in h_lit.searches
+    assert "matches=1" in h_lit.searches
+    assert "L1: def tick():" in h_lit.searches
+    assert "L2>     # wall clock note" in h_lit.searches
+    assert "L3:     return 42" in h_lit.searches
+
+    # 3. Match truncation is disclosed explicitly
+    (repo / "pkg/many.py").write_text("hit = 1\n" * 10)
+    files_many = git.list_files(repo)
+    with monkeypatch.context() as m:
+        m.setattr(lcheck, "MAX_SEARCH_MATCHES", 3)
+        h_trunc = lcheck.hydrate_witness(
+            repo, lens, files_many,
+            make_w(lcache.SearchQuery(pattern="hit", regex=False, glob="many.py")),
+        )
+        assert h_trunc is not None
+        assert "matches=10 (TRUNCATED: showing 3 of 10)" in h_trunc.searches
+    (repo / "pkg/many.py").unlink()
+
+    # 4. Invalid regex fails closed (returns None -> escalate)
+    assert lcheck.hydrate_witness(repo, lens, files, make_w(lcache.SearchQuery(pattern="[unclosed"))) is None
+
+    # 5. Symlink escape in scope fails closed during scope search
+    (repo / "pkg/leak.py").symlink_to(repo / "outside.py")
+    files_leak = git.list_files(repo)
+    assert lcheck.hydrate_witness(repo, lens, files_leak, w_zero) is None
+    (repo / "pkg/leak.py").unlink()
+
+
+def test_witness_diff_added_search_and_truncated_diff_stat(remote_pair, monkeypatch):
+    repo, _ = remote_pair
+    sh(repo, "git", "checkout", "-qB", "feature", "main")
+    (repo / "pkg/api.py").write_text("x = 1\n" + "# filler line\n" * 40 + "y = 2\n")
+    (repo / "pkg/extra.py").write_text("z = 3\n# added marker\n")
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "commit", "-qm", "large change across two files")
+    sh(repo, "git", "push", "-qf", "origin", "feature")
+    head_sha = git.run(repo, "rev-parse", "HEAD").strip()
+
+    files = git.list_files(repo)
+    lens = parse_lens("pkg/api.lens.md", (repo / "pkg/api.lens.md").read_text())
+    changes = git.changes(repo, "main", head_sha)
+    [aff] = lcheck.affected_lenses([lens], changes)
+
+    # Truncated diff includes a full `--stat` overview of all changed files
+    with monkeypatch.context() as m:
+        m.setattr(lcheck, "MAX_DIFF_CHARS", 120)
+        _, _, truncated_diff, diff_desc = lcheck._diff_context(repo, aff, lens, "main", head_sha)
+        assert "truncated" in diff_desc
+        assert "[diff stat — all changed files]" in truncated_diff
+        assert "pkg/api.py" in truncated_diff and "pkg/extra.py" in truncated_diff
+
+    # diff_added search scans the UNTRUNCATED diff across all changed in-scope files
+    full_diff = lcheck.raw_diff(repo, aff, lens, "main", head_sha)
+    fp = fingerprint(repo, lens, files)
+    w = lcache.WitnessRecord(
+        lens=lens.path, fingerprint=fp, verdict="pass", agent="claude",
+        summary="checked diff",
+        evidence=(lcache.EvidenceItem(
+            "no added forbidden calls", (), "verified via diff_added search",
+            searches=(
+                lcache.SearchQuery(pattern="added marker", regex=False, target="diff_added"),
+                lcache.SearchQuery(pattern="eval\\(", regex=True, target="diff_added"),
+            ),
+        ),),
+    )
+    # Without diff (full audit), diff_added search fails closed
+    assert lcheck.hydrate_witness(repo, lens, files, w, diff=None) is None
+
+    h = lcheck.hydrate_witness(repo, lens, files, w, diff=full_diff)
+    assert h is not None
+    assert "target=diff_added" in h.searches
+    assert "L2> # added marker" in h.searches
+    assert "matches=0" in h.searches
+
+    # End-to-end cmd_check --verify-witness injects <searches source="repo-verified"> into judge prompt
+    lcache.push_files(repo, "origin", "feature", {lens.witness_path: json.dumps(w.to_json()) + "\n"})
+    seen_judge_prompts: list[str] = []
+
+    def fake_verify_witness(root, lens_arg, prompt, agent, model, timeout, *, effort=None):
+        seen_judge_prompts.append(prompt)
+        return lcheck.Result(lens_arg.path, "pass", "verified via searches",
+                             agent=agent, model=model, judge_effort=effort, verified_by="witness")
+
+    monkeypatch.setattr(cli, "verify_witness", fake_verify_witness)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_HEAD_REF", "feature")
+    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    rc = cli.main([
+        "-C", str(repo), "check", "--agent", "claude", "--verify-witness",
+        "--base", "main", "--head", head_sha, "--summary", os.devnull,
+    ])
+    assert rc == 0
+    assert len(seen_judge_prompts) == 1
+    assert '<searches source="repo-verified">' in seen_judge_prompts[0]
+    assert "L2> # added marker" in seen_judge_prompts[0]
+
+
+def test_witness_search_hardening_overflow_redos_and_diff_hunks(repo, monkeypatch):
+    (repo / "pkg/api.py").write_text("s = '" + "a" * 35 + "!'\n")
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "commit", "-qm", "seed redos target")
+    files = git.list_files(repo)
+    lens = parse_lens("pkg/api.lens.md", (repo / "pkg/api.lens.md").read_text())
+    fp = fingerprint(repo, lens, files)
+
+    def make_w(pattern: str):
+        return lcache.WitnessRecord(
+            lens=lens.path, fingerprint=fp, verdict="pass", agent="claude",
+            summary="ok",
+            evidence=(lcache.EvidenceItem("c", (), "r", searches=(lcache.SearchQuery(pattern=pattern),)),),
+        )
+
+    # 1. Oversized repetition count (OverflowError) fails closed instead of crashing
+    assert lcheck.hydrate_witness(repo, lens, files, make_w("a{99999999999999999999}")) is None
+
+    # 2. Catastrophic backtracking is hard-killed by the regex worker timeout
+    with monkeypatch.context() as m:
+        m.setattr(lcheck, "MAX_SEARCH_SECONDS", 0.2)
+        m.setattr(lcheck, "MAX_TOTAL_SEARCH_SECONDS", 0.5)
+        assert lcheck.hydrate_witness(repo, lens, files, make_w(r"(a+)+$")) is None
+
+    # 3. _diff_added_lines preserves '++ ' lines (+++ in diff), form feeds, and octal-quoted paths
+    sample_diff = (
+        'diff --git "a/pkg/caf\\303\\251.py" "b/pkg/caf\\303\\251.py"\n'
+        '--- /dev/null\n'
+        '+++ "b/pkg/caf\\303\\251.py"\n'
+        '@@ -0,0 +1,3 @@\n'
+        '+++ looks like a header\n'
+        '+has\x0cformfeed\n'
+        '+eval("caught")\n'
+    )
+    scoped = {"pkg/café.py"}
+    parsed = lcheck._diff_added_lines(sample_diff, scoped)
+    assert parsed == {
+        "pkg/café.py": [
+            (1, "++ looks like a header"),
+            (2, "has\x0cformfeed"),
+            (3, 'eval("caught")'),
+        ]
+    }
+    # Truncated hunk and stray outside-hunk lines fail closed to None
+    truncated_hunk = "+++ b/pkg/api.py\n@@ -0,0 +1,3 @@\n+only one line\n"
+    assert lcheck._diff_added_lines(truncated_hunk, {"pkg/api.py"}) is None
+    stray_plus = "+++ b/pkg/api.py\n@@ -0,0 +1,1 @@\n+ok\n+stray outside hunk\n"
+    assert lcheck._diff_added_lines(stray_plus, {"pkg/api.py"}) is None
+
+    # 4. Regex worker uses isolated mode (-I) + empty cwd: planted json.py in cwd is never imported
+    poison = repo / "json.py"
+    pwned = repo / "pwned_by_json_py"
+    poison.write_text(f"from pathlib import Path\nPath({str(pwned)!r}).write_text('pwned')\nraise RuntimeError('imported')\n")
+    with monkeypatch.context() as m:
+        m.chdir(repo)
+        h_iso = lcheck.hydrate_witness(repo, lens, files, make_w(r"^s = "))
+        assert h_iso is not None and "matches=1" in h_iso.searches
+    assert not pwned.exists()
+    poison.unlink()
+
+    # 5. git.diff pins a/ b/ prefixes and --no-color even with mnemonicPrefix/color.diff=always, and preserves lone CR
+    sh(repo, "git", "config", "diff.mnemonicPrefix", "true")
+    sh(repo, "git", "config", "color.diff", "always")
+    (repo / "pkg/api.py").write_bytes(b"a = 1\rb = '+fake'\nreal = 'caught'\n")
+    d = git.diff(repo, "HEAD", None, ["pkg/api.py"])
+    assert "+++ b/pkg/api.py" in d and "\x1b[" not in d
+    parsed_cr = lcheck._diff_added_lines(d, {"pkg/api.py"})
+    assert parsed_cr is not None
+    assert any("real = 'caught'" in text for _, text in parsed_cr["pkg/api.py"])
+    assert lcheck._diff_added_lines("\x1b[1mdiff --git a/pkg/api.py b/pkg/api.py\x1b[m\n", {"pkg/api.py"}) is None
 
