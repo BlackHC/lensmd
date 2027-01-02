@@ -25,7 +25,7 @@ WITNESS_SUFFIX = ".witness.json"
 DEFAULT_SCOPE = ("*",)  # files directly in the lens's folder
 KNOWN_KEYS = {"title", "scope", "exclude"}
 NAME_PATTERN = r"[a-z0-9][a-z0-9._-]*"
-NAME_RE = re.compile(f"^{NAME_PATTERN}$")
+NAME_RE = re.compile(rf"^{NAME_PATTERN}\Z")
 
 
 class LensError(Exception):
@@ -179,7 +179,7 @@ def glob_to_regex(pattern: str) -> re.Pattern:
             else:
                 seg += re.escape(ch)
         out.append(seg if last else seg + "/")
-    return re.compile("^" + "".join(out) + "$")
+    return re.compile("^" + "".join(out) + r"\Z")
 
 
 # --------------------------------------------------------------------------- #
@@ -220,6 +220,10 @@ class Lens:
 
     def relative(self, repo_path: str) -> str | None:
         """Path relative to the lens folder, or None if outside it."""
+        if not repo_path or repo_path.startswith("/") or "\\" in repo_path:
+            return None
+        if any(p in ("", ".", "..") for p in repo_path.split("/")):
+            return None
         if not self.folder:
             return repo_path
         prefix = self.folder + "/"

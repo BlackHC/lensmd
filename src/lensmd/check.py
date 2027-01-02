@@ -288,6 +288,16 @@ to be read as far as the claims require."""
 INSTR_FULL = """\
 No diff: audit the whole lens. Verify every claim against all in-scope code."""
 
+INSTR_STRICT = """\
+STRICT MODE: Be skeptical and adversarial. Scrutinize edge cases, subtle
+exception/error paths, and negative or universal invariants instead of
+rationalizing borderline code. Report ambiguous claims or plausible risks as
+findings rather than glossing over them. When returning `pass`, make `evidence`
+self-contained for a tool-free CI judge: back every localized claim with exact
+`citations` and every universal/negative claim ("no file does X", "every path
+goes through Y") with complete, non-truncated `searches` covering the full
+relevant scope."""
+
 
 CACHE_BANNER = (
     "<!-- lensmd cache for {lens} @ {commit}: agent-generated hints, rewritten by "
@@ -345,10 +355,24 @@ def _diff_context(root: Path, a: Affected | None, lens: Lens, base: str | None,
 
 def build_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
                  base: str | None, head: str | None,
-                 cache: tuple[str, str] | None = None) -> str:
+                 cache: tuple[str, str] | None = None, *,
+                 strict: bool = False, retry_feedback: str | None = None) -> str:
     """``cache`` is (text, source) from cache.lookup(), or None."""
     scoped = lens.scope_files(files)
     reasons, instructions, diff, diff_desc = _diff_context(root, a, lens, base, head)
+    if strict:
+        instructions = f"{instructions}\n\n{INSTR_STRICT}"
+    if retry_feedback:
+        instructions = (
+            f"{instructions}\n\n"
+            "PREVIOUS WITNESS AUDIT FEEDBACK: Your earlier passing witness was not "
+            "accepted by the local tool-free witness judge for this reason:\n"
+            f"> {retry_feedback}\n"
+            "Re-verify carefully. If every claim truly holds, strengthen `evidence` "
+            "(add the missing exact `citations` and/or complete `searches` over the full "
+            "scope) so a tool-free judge can confirm every claim without escalating. "
+            "If you find a real contradiction, report `fail`."
+        )
 
     if cache:
         text, source = cache
@@ -927,9 +951,16 @@ def hydrate_witness(root: Path, lens: Lens, files: list[str],
 
 def build_witness_prompt(root: Path, a: Affected | None, lens: Lens, files: list[str],
                          base: str | None, head: str | None, witness: WitnessRecord,
-                         hydrated: HydratedWitness) -> str:
+                         hydrated: HydratedWitness, *, strict: bool = False) -> str:
     scoped = lens.scope_files(files)
     reasons, instructions, diff, diff_desc = _diff_context(root, a, lens, base, head)
+    if strict:
+        instructions = (
+            f"{instructions}\n\n"
+            "STRICT MODE: Be extra skeptical. Escalate on any incomplete coverage, "
+            "subtle edge case, or borderline wording rather than giving the benefit of "
+            "the doubt, and report any ambiguity or risk as a warning finding."
+        )
     prover_agent = witness.agent or "unknown"
     prover = f"{prover_agent}/{witness.model}" if witness.model else prover_agent
     payload = {
@@ -986,6 +1017,8 @@ class Finding:
         suggestion = opt_str(data, "suggestion", "")
         if JSON_BAD in (severity, kind, claim, file, line, explanation, suggestion):
             return None
+        if severity not in ("error", "warning"):
+            return None
         return cls(
             severity=severity,
             kind=kind,
@@ -1029,9 +1062,10 @@ class Result:
     evidence: list[EvidenceItem] = field(default_factory=list)
     duration_s: float = 0.0
     usage: Usage = field(default_factory=Usage)
+    dirty: bool = False
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "lens": self.lens,
             "verdict": self.verdict,
             "summary": self.summary,
@@ -1051,6 +1085,9 @@ class Result:
             "duration_s": self.duration_s,
             "usage": self.usage.to_json(),
         }
+        if self.dirty:
+            out["dirty"] = True
+        return out
 
 
 def _parse_findings(raw_findings: object) -> list[Finding] | None:

@@ -103,6 +103,13 @@ def changes(root: Path, base: str, head: str | None, *, merge_base: bool = True)
     return result
 
 
+def dirty_paths(root: Path) -> list[str]:
+    """All repo-relative paths with staged, unstaged, deleted, or untracked changes vs HEAD."""
+    wt = changes(root, "HEAD", None, merge_base=False)
+    staged = _parse_name_status(run(root, "diff", "--cached", "--name-status", "-z", "-M", "HEAD"))
+    return sorted({p for ch in (*wt, *staged) for p in ch.paths})
+
+
 def _run_raw_text(root: Path, *args: str, check: bool = True) -> str:
     """Run git and decode stdout as UTF-8 without Python universal-newline CR translation."""
     proc = subprocess.run(["git", *args], cwd=root, capture_output=True)

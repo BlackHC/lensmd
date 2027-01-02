@@ -251,8 +251,9 @@ print(json.dumps({"verdict": "pass", "summary": "ok", "findings": [], "cache": "
     wt = tmp_path / "wt"
     _sh(work, "git", "worktree", "add", "-q", "-b", "wt-branch", str(wt), "main")
     (wt / "pkg/api.py").write_text("x = 10\n")
+    _sh(wt, "git", "commit", "-qam", "worktree update")
     assert _lens(wt, "lint").returncode == 0
-    r_wt = _lens(wt, "check", "--agent", f"cmd:{fake}", "--offline", "--summary", os.devnull)
+    r_wt = _lens(wt, "check", "--base", "main", "--agent", f"cmd:{fake}", "--offline", "--summary", os.devnull)
     assert r_wt.returncode == 0, r_wt.stderr + r_wt.stdout
     assert (git.git_dir(wt) / "lensmd-pass-cache.json").is_file()
     r_show = _lens(wt, "cache", "show", "pkg/api.lens.md")

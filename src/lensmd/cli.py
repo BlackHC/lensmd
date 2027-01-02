@@ -24,7 +24,7 @@ from .core import (CACHE_SUFFIX, LENS_SUFFIX, NAME_RE, PASS_SUFFIX, WITNESS_SUFF
                    parse_lens, str_or, symlink_escapes)
 
 ICON = {"pass": "✅", "fail": "❌", "uncertain": "⚠️", "error": "💥", "cached": "♻️", "witness": "⚡"}
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
 
 def _agent_label(agent: str, model: str | None, effort: str | None = None) -> str:
@@ -40,6 +40,10 @@ class CheckConfig:
     verify_witness: bool
     judge_model: str | None
     judge_effort: str | None
+    strict: bool = False
+    fail_on_warning: bool = False
+    audit_witness: bool = False
+    witness_retries: int = 0
 
 
 @dataclass(frozen=True)
@@ -73,6 +77,7 @@ class Ctx:
     def __init__(self, args):
         self.cwd = Path(args.C).resolve() if args.C else Path.cwd().resolve()
         self.root = git.repo_root(Path(args.C or "."))
+        self.start_head = git.run(self.root, "rev-parse", "--verify", "-q", "HEAD", check=False).strip()
         self.files = git.list_files(self.root)
         self.errors: dict[str, str] = {}
         self.lenses: list[Lens] = []
@@ -145,20 +150,26 @@ class Ctx:
 
     def find_pass_hit(self, lens: Lens, local_cache: dict[str, PassRecord], fp: str,
                       cfg: CheckConfig) -> PassHit | None:
-        kw = dict(
+        cfg_kw = dict(
             effort=cfg.effort, require_ci=cfg.verify_witness,
             judge_model=cfg.judge_model, judge_effort=cfg.judge_effort,
         )
+        match_kw = dict(
+            **cfg_kw,
+            require_strict=cfg.strict,
+            require_no_warnings=cfg.fail_on_warning,
+            require_witness_audit=(cfg.audit_witness and cfg.agent in TOOL_FREE_AGENTS),
+        )
         hit = local_cache.get(lens.path)
         if hit is not None:
-            if hit.matches(fp, cfg.agent, cfg.model, **kw):
+            if hit.matches(fp, cfg.agent, cfg.model, **match_kw):
                 return PassHit(record=hit, source="local")
-            if hit.verdict != "pass" and hit.matches_config(fp, cfg.agent, cfg.model, **kw):
+            if hit.verdict != "pass" and hit.matches_config(fp, cfg.agent, cfg.model, **cfg_kw):
                 return None
         for rec, ref in self.pass_entries_for(lens):
             if rec.lens and rec.lens != lens.path:
                 continue
-            if rec.matches(fp, cfg.agent, cfg.model, **kw):
+            if rec.matches(fp, cfg.agent, cfg.model, **match_kw):
                 return PassHit(record=rec, source=ref)
         return None
 
@@ -343,16 +354,13 @@ def _resolve_targets(ctx: Ctx, args) -> ResolvedTargets | int:
     items = tuple((a.lens, a) for a in affected_lenses(lenses, changes))
     if head_sha and items:
         target_lenses = [l for l, _ in items]
-        dirty = git.changes(ctx.root, head_sha, None)
-        dirty_paths = sorted({
-            p for ch in dirty for p in ch.paths
+        dirty_paths = [
+            p for p in git.dirty_paths(ctx.root)
             if any(p == l.path or l.covers(p) for l in target_lenses)
-        })
+        ]
         if dirty_paths:
-            sample = ", ".join(dirty_paths[:5])
-            more = f" (+{len(dirty_paths) - 5} more)" if len(dirty_paths) > 5 else ""
             print(f"error: --head {head!r} was specified, but the working tree has uncommitted "
-                  f"changes to targeted files: {sample}{more}", file=sys.stderr)
+                  f"changes to targeted files: {_format_path_sample(dirty_paths)}", file=sys.stderr)
             return 2
     return ResolvedTargets(items, base, head, files, tuple(deleted_lenses(changes)))
 
@@ -361,11 +369,12 @@ def cmd_prompt(ctx: Ctx, args) -> int:
     resolved = _resolve_targets(ctx, args)
     if isinstance(resolved, int):
         return resolved
+    strict = bool(getattr(args, "strict", False))
     for i, (lens, a) in enumerate(resolved.items):
         if i:
             print("\n" + "=" * 80 + "\n")
         print(build_prompt(ctx.root, a, lens, resolved.files, resolved.base, resolved.head,
-                           ctx.cache_for(lens)))
+                           ctx.cache_for(lens), strict=strict))
     return 0
 
 
@@ -386,10 +395,26 @@ def _summary_counts(results: list[Result]) -> tuple[int, int, int, float, str]:
     return passed, n_cached, n_witness, total_dt, usage_str
 
 
+def _apply_fail_on_warning(r: Result, cfg: CheckConfig) -> None:
+    if cfg.fail_on_warning and r.verdict == "pass" and any(f.severity == "warning" for f in r.findings):
+        r.verdict = "fail"
+        r.summary = (r.summary + " " if r.summary else "") + "(failed due to --fail-on-warning)"
+
+
+def _format_path_sample(paths: list[str], limit: int = 5) -> str:
+    sample = ", ".join(paths[:limit])
+    return f"{sample} (+{len(paths) - limit} more)" if len(paths) > limit else sample
+
+
 def cmd_check(ctx: Ctx, args) -> int:
     resolved = _resolve_targets(ctx, args)
     if isinstance(resolved, int):
         return resolved
+    dirty_paths = git.dirty_paths(ctx.root)
+    if getattr(args, "clean", False) and dirty_paths:
+        print(f"error: --clean requires a clean working tree, but found uncommitted/untracked changes: "
+              f"{_format_path_sample(dirty_paths)}", file=sys.stderr)
+        return 2
     for p in resolved.deleted:
         # Removing a lens always "passes"; make it impossible to miss.
         print(f"⚠️ {p}: lens DELETED in this change; its claims are no longer checked")
@@ -419,11 +444,26 @@ def cmd_check(ctx: Ctx, args) -> int:
         print(f"note: ignoring --effort={effort!r} (unsupported by agent {agent!r})", file=sys.stderr)
         effort = None
     verify_w = bool(getattr(args, "verify_witness", False))
+    strict = bool(getattr(args, "strict", False))
+    fail_on_warning = bool(getattr(args, "fail_on_warning", False)) or strict
+    audit_witness = bool(getattr(args, "audit_witness", False)) or strict
+    raw_retries = getattr(args, "witness_retries", None)
+    if raw_retries is None:
+        witness_retries = 1 if strict else 0
+    else:
+        if raw_retries < 0:
+            print("error: --witness-retries must be >= 0", file=sys.stderr)
+            return 2
+        witness_retries = raw_retries
     judge_model = getattr(args, "judge_model", None) or os.environ.get("LENS_JUDGE_MODEL") or model
     judge_effort = getattr(args, "judge_effort", None) or os.environ.get("LENS_JUDGE_EFFORT") or effort
-    if verify_w and judge_effort and agent not in TOOL_FREE_AGENTS:
+    if (verify_w or audit_witness) and judge_effort and agent not in TOOL_FREE_AGENTS:
         judge_effort = None
-    cfg = CheckConfig(agent, model, effort, verify_w, judge_model, judge_effort)
+    cfg = CheckConfig(
+        agent, model, effort, verify_w, judge_model, judge_effort,
+        strict=strict, fail_on_warning=fail_on_warning,
+        audit_witness=audit_witness, witness_retries=witness_retries,
+    )
 
     if not args.offline:
         ctx.fetch_caches()
@@ -438,10 +478,15 @@ def cmd_check(ctx: Ctx, args) -> int:
             hit, source = matched.record, matched.source
             label = _agent_label(hit.agent or cfg.agent, hit.model, hit.effort)
             src_note = "" if source == "local" else f", {source}"
+            cur_head_now = git.run(ctx.root, "rev-parse", "--verify", "-q", "HEAD", check=False).strip()
+            cached_dirty = (
+                (bool(ctx.start_head) and cur_head_now != ctx.start_head)
+                or any(p == lens.path or lens.covers(p) for p in dirty_paths)
+            )
             results.append(Result(
                 lens.path, "pass", f"cached pass ({label}{src_note}, unchanged since)",
                 agent=cfg.agent, model=cfg.model, effort=cfg.effort, fingerprint=fp,
-                cached=True, verified_by="cache",
+                cached=True, verified_by="cache", dirty=cached_dirty,
             ))
             print(f"{ICON['cached']} {lens.path}: unchanged since last pass{src_note} (use --force to re-check)")
             if source != "local":
@@ -450,10 +495,24 @@ def cmd_check(ctx: Ctx, args) -> int:
         todo.append((lens, a, fp))
 
     if todo:
-        head_commit = git.run(ctx.root, "rev-parse", resolved.head or "HEAD").strip()
+        head_commit = (
+            git.run(ctx.root, "rev-parse", resolved.head).strip()
+            if resolved.head else (ctx.start_head or git.run(ctx.root, "rev-parse", "HEAD").strip())
+        )
         label = _agent_label(cfg.agent, cfg.model, cfg.effort)
-        mode_note = (f" (witness judge: {_agent_label(cfg.agent, cfg.judge_model, cfg.judge_effort)})"
-                     if cfg.verify_witness else "")
+        mode_bits = []
+        if cfg.strict:
+            mode_bits.append("strict")
+        elif cfg.fail_on_warning:
+            mode_bits.append("fail-on-warning")
+        if cfg.verify_witness:
+            mode_bits.append(f"witness judge: {_agent_label(cfg.agent, cfg.judge_model, cfg.judge_effort)}")
+        elif cfg.audit_witness:
+            if cfg.agent in TOOL_FREE_AGENTS:
+                mode_bits.append(f"audit witness: {_agent_label(cfg.agent, cfg.judge_model, cfg.judge_effort)}")
+            else:
+                mode_bits.append("audit witness: hydration only")
+        mode_note = f" ({'; '.join(mode_bits)})" if mode_bits else ""
         print(f"checking {len(todo)} lens(es) with {label}{mode_note}...", file=sys.stderr)
 
         def work(item):
@@ -466,11 +525,12 @@ def cmd_check(ctx: Ctx, args) -> int:
                 if found is not None:
                     wprompt = build_witness_prompt(
                         ctx.root, a, lens, resolved.files, resolved.base, resolved.head,
-                        found.witness, found.hydrated,
+                        found.witness, found.hydrated, strict=cfg.strict,
                     )
                     wr = verify_witness(ctx.root, lens, wprompt, cfg.agent, cfg.judge_model,
                                         args.timeout, effort=cfg.judge_effort)
                     if wr.verdict in ("pass", "fail"):
+                        _apply_fail_on_warning(wr, cfg)
                         # Keep the check's configured model/effort for pass-cache keying and
                         # attach judge_model/judge_effort for witness metadata.
                         wr.model = cfg.model
@@ -480,24 +540,129 @@ def cmd_check(ctx: Ctx, args) -> int:
                         return lens, fp, wr, time.monotonic() - t0
                     print(f"note: escalating {lens.path} from {found.ref} to full check ({wr.summary})",
                           file=sys.stderr)
+
+            lens_cache = ctx.cache_for(lens)
             prompt = build_prompt(ctx.root, a, lens, resolved.files, resolved.base, resolved.head,
-                                  ctx.cache_for(lens))
+                                  lens_cache, strict=cfg.strict)
             r = verify(ctx.root, lens, prompt, cfg.agent, cfg.model, args.timeout, effort=cfg.effort)
             if wr is not None:
                 r.duration_s = round(r.duration_s + wr.duration_s, 2)
                 r.usage = sum_usage([wr, r])
+            _apply_fail_on_warning(r, cfg)
+
+            if cfg.audit_witness and r.verdict == "pass":
+                loaded_diff: str | None = None
+                diff_computed = False
+                for attempt in range(cfg.witness_retries + 1):
+                    clean_ev = sanitize_evidence(r.evidence)
+                    feedback: str | None = None
+                    if not clean_ev:
+                        feedback = "prover returned no valid witness evidence (must include citations and/or searches)"
+                    else:
+                        wrec = WitnessRecord(
+                            lens=lens.path,
+                            fingerprint=fp,
+                            verdict="pass",
+                            agent=cfg.agent,
+                            model=cfg.model or None,
+                            summary=r.summary,
+                            evidence=tuple(clean_ev),
+                        )
+                        needs_diff = any(sq.target == "diff_added" for ev in clean_ev for sq in ev.searches)
+                        if needs_diff and not diff_computed:
+                            loaded_diff = raw_diff(ctx.root, a, lens, resolved.base, resolved.head)
+                            diff_computed = True
+                        hydrated = hydrate_witness(ctx.root, lens, resolved.files, wrec, diff=loaded_diff)
+                        if hydrated is None:
+                            feedback = (
+                                "witness failed deterministic hydration "
+                                "(invalid citation, search, glob, regex, timeout, or size cap)"
+                            )
+                        elif cfg.agent in TOOL_FREE_AGENTS:
+                            wprompt = build_witness_prompt(
+                                ctx.root, a, lens, resolved.files, resolved.base, resolved.head,
+                                wrec, hydrated, strict=cfg.strict,
+                            )
+                            awr = verify_witness(ctx.root, lens, wprompt, cfg.agent, cfg.judge_model,
+                                                 args.timeout, effort=cfg.judge_effort)
+                            r.duration_s = round(r.duration_s + awr.duration_s, 2)
+                            r.usage = sum_usage([r, awr])
+                            if awr.verdict == "pass":
+                                if awr.findings:
+                                    r.findings = list(r.findings) + list(awr.findings)
+                                if cfg.fail_on_warning and any(f.severity == "warning" for f in awr.findings):
+                                    r.verdict = "fail"
+                                    r.summary = f"witness judge reported warnings under --fail-on-warning: {awr.summary}"
+                                    break
+                                r.verified_by = "witness"
+                                r.judge_model = cfg.judge_model
+                                r.judge_effort = cfg.judge_effort
+                                break
+                            if awr.verdict == "fail":
+                                r.verdict = "fail"
+                                r.findings = list(awr.findings)
+                                r.summary = f"witness judge failed: {awr.summary}"
+                                break
+                            feedback = f"tool-free witness judge escalated: {awr.summary}"
+                        else:
+                            # Backend has no tool-free judge; deterministic hydration succeeded.
+                            break
+
+                    if feedback is None:
+                        break
+                    if attempt < cfg.witness_retries:
+                        print(f"note: local witness audit needs stronger evidence for {lens.path} "
+                              f"({feedback}); retrying prover ({attempt + 1}/{cfg.witness_retries})...",
+                              file=sys.stderr)
+                        retry_prompt = build_prompt(
+                            ctx.root, a, lens, resolved.files, resolved.base, resolved.head,
+                            lens_cache, strict=cfg.strict, retry_feedback=feedback,
+                        )
+                        prev_dt, prev_usage = r.duration_s, r.usage
+                        r = verify(ctx.root, lens, retry_prompt, cfg.agent, cfg.model,
+                                   args.timeout, effort=cfg.effort)
+                        r.duration_s = round(prev_dt + r.duration_s, 2)
+                        r.usage = sum_usage([prev_usage, r.usage])
+                        _apply_fail_on_warning(r, cfg)
+                        if r.verdict != "pass":
+                            break
+                    else:
+                        r.verdict = "fail"
+                        r.summary = f"witness audit failed: {feedback}"
+                        break
+
             return lens, fp, r, time.monotonic() - t0
 
         is_ci = os.environ.get("GITHUB_ACTIONS") == "true"
+        warned_out_of_scope_dirty = False
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             for lens, fp, r, dt in pool.map(work, todo):
+                post_dirty = git.dirty_paths(ctx.root)
+                all_dirty = sorted({*dirty_paths, *post_dirty})
+                cur_head = git.run(ctx.root, "rev-parse", "HEAD").strip()
+                try:
+                    cur_lens = load_lens(ctx.root, lens.path)
+                    cur_fp = fingerprint(ctx.root, cur_lens, git.list_files(ctx.root))
+                except (LensError, OSError, UnicodeDecodeError):
+                    cur_fp = ""
+                lens_dirty = (
+                    cur_head != head_commit
+                    or (bool(ctx.start_head) and cur_head != ctx.start_head)
+                    or cur_fp != fp
+                    or any(p == lens.path or lens.covers(p) for p in all_dirty)
+                )
                 r.fingerprint = fp
-                r.commit = head_commit[:12]
+                r.commit = "" if lens_dirty else head_commit[:12]
+                r.dirty = lens_dirty
                 results.append(r)
                 _print_result(r, dt, args.verbose)
                 snapshot_updates: dict[str, str] = {}
                 snapshot_removals: set[str] = set()
                 now = int(time.time())
+                no_warnings = (
+                    r.verdict == "pass"
+                    and not any(f.severity == "warning" for f in r.findings)
+                )
                 rec = PassRecord(
                     lens=lens.path,
                     fingerprint=fp,
@@ -507,40 +672,58 @@ def cmd_check(ctx: Ctx, args) -> int:
                     effort=cfg.effort or None,
                     origin="ci" if is_ci else "local",
                     checked_at=now,
-                    commit=head_commit[:12],
+                    commit="" if lens_dirty else head_commit[:12],
                     verified_by=r.verified_by,
                     judge_model=r.judge_model if r.verified_by == "witness" else None,
                     judge_effort=r.judge_effort if r.verified_by == "witness" else None,
+                    strict=cfg.strict,
+                    no_warnings=no_warnings,
                 )
                 if r.verdict == "pass":
                     cache[lens.path] = rec
-                    snapshot_updates[lens.pass_path] = json.dumps(rec.to_json(), indent=1, sort_keys=True) + "\n"
                     clean_ev = sanitize_evidence(r.evidence)
                     if clean_ev:
                         r.evidence = clean_ev
-                        wrec = WitnessRecord(
-                            lens=lens.path,
-                            fingerprint=fp,
-                            verdict="pass",
-                            agent=cfg.agent,
-                            model=cfg.model or None,
-                            summary=r.summary,
-                            evidence=tuple(clean_ev),
-                            checked_at=now,
-                            commit=head_commit[:12],
-                        )
-                        snapshot_updates[lens.witness_path] = json.dumps(wrec.to_json(), indent=1, sort_keys=True) + "\n"
+                    if not lens_dirty:
+                        snapshot_updates[lens.pass_path] = json.dumps(rec.to_json(), indent=1, sort_keys=True) + "\n"
+                        if clean_ev:
+                            wrec = WitnessRecord(
+                                lens=lens.path,
+                                fingerprint=fp,
+                                verdict="pass",
+                                agent=cfg.agent,
+                                model=cfg.model or None,
+                                summary=r.summary,
+                                evidence=tuple(clean_ev),
+                                checked_at=now,
+                                commit=head_commit[:12],
+                            )
+                            snapshot_updates[lens.witness_path] = (
+                                json.dumps(wrec.to_json(), indent=1, sort_keys=True) + "\n"
+                            )
                 elif r.verdict in ("fail", "uncertain"):
                     cache[lens.path] = rec
-                    snapshot_removals.update({lens.pass_path, lens.witness_path})
+                    if not lens_dirty:
+                        snapshot_removals.update({lens.pass_path, lens.witness_path})
                 else:
-                    cache.pop(lens.path, None)
-                    snapshot_removals.update({lens.pass_path, lens.witness_path})
-                if r.cache.strip() and r.verdict in ("pass", "fail"):
+                    existing = cache.get(lens.path)
+                    if existing is not None and existing.verdict == "pass":
+                        cache.pop(lens.path, None)
+                    if not lens_dirty:
+                        snapshot_removals.update({lens.pass_path, lens.witness_path})
+                if r.cache.strip() and r.verdict in ("pass", "fail") and not lens_dirty:
                     r.cache = render_cache(lens, r.cache, head_commit)
                     r.cache_path = lens.cache_path
                     snapshot_updates[lens.cache_path] = r.cache
-                if (snapshot_updates or snapshot_removals) and args.write_cache and ctx.branch:
+                if lens_dirty and args.write_cache and ctx.branch and r.verdict in ("pass", "fail"):
+                    print("   note: uncommitted changes in scope; skipped branch ref cache/witness write "
+                          "(commit first to publish)")
+                elif (snapshot_updates or snapshot_removals) and args.write_cache and ctx.branch:
+                    if all_dirty and not warned_out_of_scope_dirty and snapshot_updates:
+                        print(f"warning: working tree has uncommitted out-of-scope file(s) "
+                              f"({_format_path_sample(all_dirty)}); commit or pass --clean so witnesses "
+                              "don't mention uncommitted files", file=sys.stderr)
+                        warned_out_of_scope_dirty = True
                     lcache.write_local(ctx.root, ctx.branch, snapshot_updates, remove=snapshot_removals)
                     if lens.cache_path in snapshot_updates:
                         print(f"   cache updated in {lcache.LOCAL_NS}{ctx.branch} "
@@ -744,7 +927,7 @@ def cmd_copilot(ctx: Ctx, args) -> int:
 
 
 def _parse_report_pass_base(r: dict[str, Any], now: int) -> tuple[str, str, str, str | None, str, int] | None:
-    if r.get("verdict") != "pass" or r.get("cached"):
+    if r.get("verdict") != "pass" or r.get("cached") or r.get("dirty"):
         return None
     lens, fp, agent = r.get("lens") or "", r.get("fingerprint") or "", r.get("agent") or ""
     if not (isinstance(lens, str) and lens.endswith(LENS_SUFFIX)
@@ -761,6 +944,8 @@ def _parse_report_pass_base(r: dict[str, Any], now: int) -> tuple[str, str, str,
 def _caches_from_rows(rows: list[dict[str, Any]]) -> dict[str, str]:
     files: dict[str, str] = {}
     for r in rows:
+        if r.get("dirty"):
+            continue
         cp, text, lens = r.get("cache_path") or "", r.get("cache") or "", r.get("lens") or ""
         if not text.strip() or r.get("verdict") not in ("pass", "fail"):
             continue
@@ -786,6 +971,11 @@ def _passes_from_rows(rows: list[dict[str, Any]]) -> dict[str, str]:
             print(f"skipping suspicious pass entry {pp!r} for {lens!r}", file=sys.stderr)
             continue
         verified_by = str_or(r, "verified_by")
+        raw_findings = r.get("findings")
+        no_warnings = (
+            isinstance(raw_findings, list)
+            and not any(isinstance(f, dict) and f.get("severity") == "warning" for f in raw_findings)
+        )
         rec = PassRecord(
             lens=lens,
             fingerprint=fp,
@@ -799,6 +989,7 @@ def _passes_from_rows(rows: list[dict[str, Any]]) -> dict[str, str]:
             verified_by=verified_by,
             judge_model=(str_or(r, "judge_model") or None) if verified_by == "witness" else None,
             judge_effort=(str_or(r, "judge_effort") or None) if verified_by == "witness" else None,
+            no_warnings=no_warnings,
         )
         files[pp] = json.dumps(rec.to_json(), indent=1, sort_keys=True) + "\n"
     return files
@@ -973,17 +1164,27 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name, help=hlp)
         p.add_argument("lens", nargs="*", help="specific lenses (full audit, ignores diff)")
         p.add_argument("--all", action="store_true", help="full audit of every lens")
+        p.add_argument("--strict", action="store_true",
+                       help="adversarial strict mode (for check: implies --fail-on-warning, --audit-witness, --witness-retries 1)")
         add_range_args(p)
         if name == "check":
             p.add_argument("--agent", help="claude | codex | agy | cmd:<command> (default: $LENS_AGENT or auto)")
             p.add_argument("--model", help="model override (default: $LENS_MODEL)")
             p.add_argument("--effort", help="reasoning effort override for claude/agy (default: $LENS_EFFORT)")
+            p.add_argument("--fail-on-warning", action="store_true",
+                           help="treat any warning-severity finding as a failure")
+            p.add_argument("--clean", action="store_true",
+                           help="fail immediately if the working tree has any uncommitted or untracked changes")
             p.add_argument("--verify-witness", action="store_true",
                            help="verify pushed witnesses with a single tool-free judge call (escalates on doubt)")
+            p.add_argument("--audit-witness", action="store_true",
+                           help="after a local pass, hydrate and audit the produced witness with the tool-free judge")
+            p.add_argument("--witness-retries", type=int, default=None,
+                           help="retries with judge feedback when --audit-witness escalates (default: 1 under --strict, else 0)")
             p.add_argument("--judge-model",
-                           help="model override for --verify-witness judge (default: $LENS_JUDGE_MODEL or --model)")
+                           help="model override for witness judge (default: $LENS_JUDGE_MODEL or --model)")
             p.add_argument("--judge-effort",
-                           help="effort override for --verify-witness judge (default: $LENS_JUDGE_EFFORT or --effort)")
+                           help="effort override for witness judge (default: $LENS_JUDGE_EFFORT or --effort)")
             p.add_argument("-j", "--jobs", type=int, default=4)
             p.add_argument("--timeout", type=int, default=900, help="seconds per lens")
             p.add_argument("--force", action="store_true", help="ignore cached passes and witnesses")

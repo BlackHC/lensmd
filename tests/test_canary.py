@@ -87,13 +87,13 @@ def bookshop_repo(tmp_path: Path) -> Path:
     return repo
 
 
-def _run_check(repo: Path, agent: str, report_dir: Path) -> tuple[int, dict]:
+def _run_check(repo: Path, agent: str, report_dir: Path, *, base: str = "HEAD") -> tuple[int, dict]:
     report = report_dir / "report.json"
     argv = [
         "-C", str(repo),
         "check",
         "--agent", agent,
-        "--base", "HEAD",
+        "--base", base,
         "--offline",
         "--force",
         "--timeout", str(_timeout()),
@@ -112,12 +112,13 @@ def _run_check(repo: Path, agent: str, report_dir: Path) -> tuple[int, dict]:
 
 @pytest.mark.canary
 def test_canary_pass_and_cache(bookshop_repo: Path, agent: str, tmp_path: Path):
-    """Harmless code change passes verification and writes cache only to hidden git refs."""
+    """Harmless committed change passes verification and writes cache only to hidden git refs."""
     pricing = bookshop_repo / "pricing.py"
     original = pricing.read_text() + "\n# harmless comment for canary check\n"
     pricing.write_text(original)
+    _sh(bookshop_repo, "git", "commit", "-qam", "harmless comment")
 
-    rc, res = _run_check(bookshop_repo, agent, tmp_path)
+    rc, res = _run_check(bookshop_repo, agent, tmp_path, base="HEAD~1")
     assert rc == 0, f"{agent} failed clean check: {res!r}"
     assert res["verdict"] == "pass", f"expected pass: {res!r}"
     assert not any(f.get("severity") == "error" for f in res["findings"])

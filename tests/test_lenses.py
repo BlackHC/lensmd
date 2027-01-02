@@ -10,6 +10,7 @@ from lensmd import backends as lbackends
 from lensmd import cache as lcache
 from lensmd import check as lcheck
 from lensmd import cli, git
+from lensmd import core as lcore
 from lensmd.backends import extract_json
 from lensmd.check import affected_lenses, build_prompt, to_result
 from lensmd.core import (LensError, fingerprint, glob_to_regex, meta_path, parse_frontmatter,
@@ -212,9 +213,10 @@ def test_check_with_fake_agent(repo, tmp_path_factory, capsys):
                     '"claim":"c","file":"pkg/api.py","line":1,"explanation":"e","suggestion":""}]}\'\n')
     fake.chmod(0o755)
     (repo / "pkg/api.py").write_text("x = 3\n")
+    sh(repo, "git", "commit", "-qam", "edit api")
     report = tmp_path_factory.mktemp("out") / "r.json"
-    rc = cli.main(["-C", str(repo), "check", "--agent", f"cmd:{fake}", "--report", str(report),
-                   "--summary", os.devnull])
+    rc = cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", f"cmd:{fake}",
+                   "--report", str(report), "--summary", os.devnull])
     assert rc == 1
     [r] = json.loads(report.read_text())
     assert r["verdict"] == "fail" and r["cache_path"] == "pkg/.lenses/api.cache.md"
@@ -224,8 +226,8 @@ def test_check_with_fake_agent(repo, tmp_path_factory, capsys):
     assert source == "refs/lensmd/local/main"
     assert text.startswith("<!-- lensmd cache for pkg/api.lens.md @ ") and text.endswith("n\n")
     # the banner is stripped before the cache is shown to the next agent
-    [a] = affected(repo)
-    p = build_prompt(repo, a, a.lens, git.list_files(repo), "HEAD", None, (text, source))
+    [a] = affected(repo, base="HEAD~1")
+    p = build_prompt(repo, a, a.lens, git.list_files(repo), "HEAD~1", None, (text, source))
     assert 'source="refs/lensmd/local/main"' in p and "\nn\n</cache>" in p
     assert "lensmd cache for" not in p
 
@@ -2232,4 +2234,341 @@ def test_witness_search_hardening_overflow_redos_and_diff_hunks(repo, monkeypatc
     assert parsed_cr is not None
     assert any("real = 'caught'" in text for _, text in parsed_cr["pkg/api.py"])
     assert lcheck._diff_added_lines("\x1b[1mdiff --git a/pkg/api.py b/pkg/api.py\x1b[m\n", {"pkg/api.py"}) is None
+
+
+def test_dirty_working_tree_ref_protection_and_clean_flag(repo, tmp_path_factory, capsys, monkeypatch):
+    calls = {"n": 0}
+
+    def fake_verify(root, lens, prompt, agent, model, timeout, *, effort=None):
+        calls["n"] += 1
+        ev = [lcache.EvidenceItem("c", (lcache.Citation("pkg/api.py", 1, 1),), "ok")]
+        return lcheck.Result(lens.path, "pass", "ok", cache="map", agent=agent, model=model, evidence=ev)
+
+    monkeypatch.setattr(cli, "verify", fake_verify)
+
+    # 1. Uncommitted in-scope edit: check passes & updates git-dir pass cache,
+    #    but NEVER writes cache/pass/witness to refs/lensmd/local/main.
+    (repo / "pkg/api.py").write_text("x = 42\n")
+    report = tmp_path_factory.mktemp("out") / "dirty-report.json"
+    capsys.readouterr()
+    rc = cli.main(["-C", str(repo), "check", "--agent", "claude", "--offline",
+                   "--report", str(report), "--summary", os.devnull])
+    assert rc == 0 and calls["n"] == 1
+    out = capsys.readouterr().out
+    assert "skipped branch ref cache/witness write" in out
+    assert lcache.ref_sha(repo, "refs/lensmd/local/main") is None
+    [row] = json.loads(report.read_text())
+    assert row["commit"] == "" and row["cache_path"] == "" and row["dirty"] is True
+    # cache push --from-report skips dirty rows completely (no cache, pass, or witness published)
+    assert cli._snapshot_from_report(str(report)) == {}
+
+    # Second run on same dirty working tree still hits clone-local .git pass cache
+    assert cli.main(["-C", str(repo), "check", "--agent", "claude", "--offline",
+                     "--summary", os.devnull]) == 0
+    assert calls["n"] == 1
+
+    # 2. --clean rejects uncommitted changes immediately with exit code 2
+    capsys.readouterr()
+    assert cli.main(["-C", str(repo), "check", "--clean", "--agent", "claude",
+                     "--offline", "--summary", os.devnull]) == 2
+    assert "--clean requires a clean working tree" in capsys.readouterr().err
+
+    # 3. Commit pkg/api.py, but leave an unrelated untracked file outside scope:
+    #    --clean still rejects it; normal check writes the ref and warns on stderr.
+    sh(repo, "git", "add", "pkg/api.py")
+    sh(repo, "git", "commit", "-qm", "commit api")
+    (repo / "scratch_outside.py").write_text("tmp = 1\n")
+    assert cli.main(["-C", str(repo), "check", "--clean", "--base", "HEAD~1",
+                     "--agent", "claude", "--offline", "--summary", os.devnull]) == 2
+
+    capsys.readouterr()
+    rc2 = cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--force",
+                    "--agent", "claude", "--offline", "--summary", os.devnull])
+    assert rc2 == 0
+    captured = capsys.readouterr()
+    assert "uncommitted out-of-scope file(s)" in captured.err
+    assert "scratch_outside.py" in captured.err
+    assert lcache.read_file(repo, "refs/lensmd/local/main", "pkg/.lenses/api.cache.md") is not None
+    assert lcache.read_file(repo, "refs/lensmd/local/main", "pkg/.lenses/api.witness.json") is not None
+
+    # 4. Staged-only index change (reverted in working tree) is still rejected by --clean
+    (repo / "scratch_outside.py").unlink()
+    (repo / "staged_only.txt").write_text("hi\n")
+    sh(repo, "git", "add", "staged_only.txt")
+    (repo / "staged_only.txt").unlink()
+    assert cli.main(["-C", str(repo), "check", "--clean", "--base", "HEAD~1",
+                     "--agent", "claude", "--offline", "--summary", os.devnull]) == 2
+    sh(repo, "git", "reset", "-q", "HEAD", "staged_only.txt")
+
+    # 5. Once completely clean, --clean succeeds
+    assert cli.main(["-C", str(repo), "check", "--clean", "--base", "HEAD~1",
+                     "--agent", "claude", "--offline", "--summary", os.devnull]) == 0
+
+
+def test_fail_on_warning_and_pass_cache_monotonicity(repo, monkeypatch):
+    (repo / "pkg/api.py").write_text("x = 7\n")
+    sh(repo, "git", "commit", "-qam", "edit api")
+
+    findings_box = {"findings": [lcheck.Finding("warning", "lens-ambiguous", "c", "pkg/api.py", 1, "vague", "fix")]}
+    calls = {"n": 0}
+
+    def fake_verify(root, lens, prompt, agent, model, timeout, *, effort=None):
+        calls["n"] += 1
+        return lcheck.Result(lens.path, "pass", "ok", findings=list(findings_box["findings"]),
+                             agent=agent, model=model)
+
+    monkeypatch.setattr(cli, "verify", fake_verify)
+
+    # Normal check passes with a warning and caches (no_warnings=False)
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--offline", "--summary", os.devnull]) == 0
+    assert calls["n"] == 1
+
+    # --fail-on-warning MUST NOT reuse the warning-containing cached pass, and downgrades pass -> fail
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--fail-on-warning", "--offline", "--summary", os.devnull]) == 1
+    assert calls["n"] == 2
+
+    # Once warning is gone, --fail-on-warning passes and caches no_warnings=True
+    findings_box["findings"] = []
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--fail-on-warning", "--offline", "--summary", os.devnull]) == 0
+    assert calls["n"] == 3
+
+    # Subsequent --fail-on-warning hits cache; normal check also hits cache
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--fail-on-warning", "--offline", "--summary", os.devnull]) == 0
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--offline", "--summary", os.devnull]) == 0
+    assert calls["n"] == 3
+
+
+def test_audit_witness_retries_and_strict_mode(repo, capsys, monkeypatch):
+    (repo / "pkg/api.py").write_text("x = 9\n")
+    sh(repo, "git", "commit", "-qam", "edit api")
+
+    # Negative --witness-retries fails fast with exit 2
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--witness-retries", "-1", "--offline", "--summary", os.devnull]) == 2
+
+    # prompt --strict includes STRICT MODE framing
+    capsys.readouterr()
+    assert cli.main(["-C", str(repo), "prompt", "--base", "HEAD~1", "--strict"]) == 0
+    assert "STRICT MODE:" in capsys.readouterr().out
+
+    # --strict implies --audit-witness + --witness-retries 1:
+    # attempt 0 judge escalates -> prover retried with feedback -> attempt 1 judge passes
+    prover_prompts: list[str] = []
+    judge_prompts: list[str] = []
+
+    def fake_verify(root, lens, prompt, agent, model, timeout, *, effort=None):
+        prover_prompts.append(prompt)
+        ev = [lcache.EvidenceItem("c", (lcache.Citation("pkg/api.py", 1, 1),), "ok")]
+        return lcheck.Result(lens.path, "pass", "ok", cache="m", agent=agent, model=model, evidence=ev)
+
+    def fake_verify_witness(root, lens, prompt, agent, model, timeout, *, effort=None):
+        judge_prompts.append(prompt)
+        if len(judge_prompts) == 1:
+            return lcheck.Result(lens.path, "escalate", "need search across folder",
+                                 agent=agent, model=model, judge_effort=effort, verified_by="witness")
+        return lcheck.Result(lens.path, "pass", "verified",
+                             agent=agent, model=model, judge_effort=effort, verified_by="witness")
+
+    monkeypatch.setattr(cli, "verify", fake_verify)
+    monkeypatch.setattr(cli, "verify_witness", fake_verify_witness)
+
+    rc = cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                   "--strict", "--clean", "--offline", "--summary", os.devnull])
+    assert rc == 0
+    assert len(prover_prompts) == 2 and len(judge_prompts) == 2
+    assert "STRICT MODE:" in prover_prompts[0]
+    assert "STRICT MODE:" in judge_prompts[0]
+    assert "PREVIOUS WITNESS AUDIT FEEDBACK:" in prover_prompts[1]
+    assert "need search across folder" in prover_prompts[1]
+
+    # Second --strict run hits the strict + witness-audited cache with 0 calls
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--strict", "--clean", "--offline", "--summary", os.devnull]) == 0
+    assert len(prover_prompts) == 2 and len(judge_prompts) == 2
+
+    # Audit judge warning without --fail-on-warning is merged into findings (no_warnings=False),
+    # so a subsequent --fail-on-warning --audit-witness does NOT reuse that cached pass.
+    judge_warn_calls = {"n": 0}
+
+    def judge_with_warning(root, lens, prompt, agent, model, timeout, *, effort=None):
+        judge_warn_calls["n"] += 1
+        return lcheck.Result(
+            lens.path, "pass", "ok with note",
+            findings=[lcheck.Finding("warning", "lens-ambiguous", "c", "pkg/api.py", 1, "note", "fix")],
+            agent=agent, model=model, judge_effort=effort, verified_by="witness",
+        )
+
+    monkeypatch.setattr(cli, "verify_witness", judge_with_warning)
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--audit-witness", "--force", "--offline", "--summary", os.devnull]) == 0
+    assert judge_warn_calls["n"] == 1
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--audit-witness", "--fail-on-warning", "--offline", "--summary", os.devnull]) == 1
+    assert judge_warn_calls["n"] == 2
+
+    # When judge escalates with --witness-retries 0, check fails
+    monkeypatch.setattr(
+        cli, "verify_witness",
+        lambda root, lens, prompt, agent, model, timeout, *, effort=None: lcheck.Result(
+            lens.path, "escalate", "missing scope search",
+            agent=agent, model=model, judge_effort=effort, verified_by="witness",
+        ),
+    )
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--audit-witness", "--witness-retries", "0", "--force",
+                     "--offline", "--summary", os.devnull]) == 1
+
+    # When judge returns hard fail, prover is NOT retried even with --witness-retries 2
+    prover_prompts.clear()
+    monkeypatch.setattr(
+        cli, "verify_witness",
+        lambda root, lens, prompt, agent, model, timeout, *, effort=None: lcheck.Result(
+            lens.path, "fail", "contradiction found",
+            findings=[lcheck.Finding("error", "drift", "c", "pkg/api.py", 1, "bad", "fix")],
+            agent=agent, model=model, judge_effort=effort, verified_by="witness",
+        ),
+    )
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                     "--audit-witness", "--witness-retries", "2", "--force",
+                     "--offline", "--summary", os.devnull]) == 1
+    assert len(prover_prompts) == 1
+
+    # Non-tool-free backend (cmd:) under --audit-witness fails on empty evidence, passes when hydratable
+    monkeypatch.setattr(
+        cli, "verify",
+        lambda root, lens, prompt, agent, model, timeout, *, effort=None: lcheck.Result(
+            lens.path, "pass", "ok", agent=agent, model=model, evidence=[],
+        ),
+    )
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "cmd:true",
+                     "--audit-witness", "--force", "--offline", "--summary", os.devnull]) == 1
+    monkeypatch.setattr(cli, "verify", fake_verify)
+    assert cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "cmd:true",
+                     "--audit-witness", "--force", "--offline", "--summary", os.devnull]) == 0
+
+
+def test_transient_error_preserves_negative_tombstone(remote_pair, monkeypatch):
+    repo, _ = remote_pair
+    sh(repo, "git", "checkout", "-qB", "feature", "main")
+    (repo / "pkg/api.py").write_text("x = 123\n")
+    sh(repo, "git", "commit", "-qam", "edit api")
+    sh(repo, "git", "push", "-qf", "origin", "feature")
+
+    lens = parse_lens("pkg/api.lens.md", (repo / "pkg/api.lens.md").read_text())
+    fp = fingerprint(repo, lens, git.list_files(repo))
+    remote_pass = lcache.PassRecord(
+        lens=lens.path, fingerprint=fp, verdict="pass",
+        agent="claude", model=None, effort="medium", origin="ci", checked_at=100,
+    )
+    lcache.push_files(repo, "origin", "feature", {lens.pass_path: json.dumps(remote_pass.to_json()) + "\n"})
+    lcache.fetch(repo, "origin")
+
+    verdict_box = {"verdict": "fail"}
+    calls = {"n": 0}
+
+    def fake_verify(root, lens_arg, prompt, agent, model, timeout, *, effort=None):
+        calls["n"] += 1
+        return lcheck.Result(lens_arg.path, verdict_box["verdict"], verdict_box["verdict"],
+                             agent=agent, model=model)
+
+    monkeypatch.setattr(cli, "verify", fake_verify)
+
+    # 1. Forced fail writes a negative git-dir tombstone that blocks the remote pass.
+    assert cli.main(["-C", str(repo), "check", "--base", "main", "--agent", "claude",
+                     "--effort", "medium", "--force", "--offline", "--summary", os.devnull]) == 1
+    assert calls["n"] == 1
+
+    # 2. Subsequent transient error MUST preserve the negative tombstone (not resurrect remote pass).
+    verdict_box["verdict"] = "error"
+    assert cli.main(["-C", str(repo), "check", "--base", "main", "--agent", "claude",
+                     "--effort", "medium", "--offline", "--summary", os.devnull]) == 1
+    assert calls["n"] == 2
+
+    # 3. Next normal run still cannot reuse the remote pass because the tombstone survived.
+    verdict_box["verdict"] = "pass"
+    assert cli.main(["-C", str(repo), "check", "--base", "main", "--agent", "claude",
+                     "--effort", "medium", "--offline", "--summary", os.devnull]) == 0
+    assert calls["n"] == 3
+
+
+def test_banner_spaces_regex_anchors_finding_severity_and_push_local_cas(remote_pair, monkeypatch):
+    repo, _ = remote_pair
+    c1 = git.run(repo, "rev-parse", "HEAD").strip()
+    (repo / "my dir").mkdir()
+    (repo / "my dir/api.lens.md").write_text("---\nscope: ['*.py']\n---\n# API\n- claim\n")
+    (repo / "my dir/api.py").write_text("x = 1\n")
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "commit", "-qm", "space dir")
+    c2 = git.run(repo, "rev-parse", "HEAD").strip()
+
+    # 1. Banner parsing & freshness work when folder path contains spaces
+    lens = parse_lens("my dir/api.lens.md", (repo / "my dir/api.lens.md").read_text())
+    old_banner = lcheck.render_cache(lens, "old", c1)
+    new_banner = lcheck.render_cache(lens, "new", c2)
+    assert lcache.banner_commit(old_banner) == c1[:12]
+    assert lcache.banner_commit(new_banner) == c2[:12]
+    assert lcache.strictly_older(repo, old_banner, new_banner)
+    assert lcache.staleness(repo, new_banner, lens).status == "current"
+
+    # 2. Trailing newlines are rejected by snapshot path, commit, and lens name regexes
+    assert not lcache.valid_snapshot_path("pkg/.lenses/api.cache.md\n")
+    assert not lcache.valid_snapshot_path("a\nb/.lenses/api.cache.md")
+    assert not lcache.COMMIT_RE.match("abcdef1\n")
+    assert not lcore.NAME_RE.match("api\n")
+
+    # 3. Unknown or missing finding severity fails closed in to_result and to_witness_result
+    for bad in ({}, {"severity": ""}, {"severity": "critical"}, {"severity": "Error"}):
+        assert lcheck.Finding.from_json(bad) is None
+        assert lcheck.to_result(lens, {"verdict": "pass", "findings": [bad]}, "").verdict == "error"
+        assert lcheck.to_witness_result(lens, {"verdict": "pass", "findings": [bad]}, "").verdict == "escalate"
+
+    # 4. push_local uses CAS delete: concurrent local write during push_files is preserved
+    lcache.write_local(repo, "main", {A: "first"})
+    real_push_files = lcache.push_files
+
+    def push_with_concurrent_write(root, remote, branch, files):
+        res = real_push_files(root, remote, branch, files)
+        lcache.write_local(root, branch, {B: "concurrent"})
+        return res
+
+    monkeypatch.setattr(lcache, "push_files", push_with_concurrent_write)
+    lcache.push_local(repo, "origin", "main")
+    assert lcache.read_file(repo, f"{lcache.LOCAL_NS}main", B) == "concurrent"
+
+    # 5. Root-level lens never covers '../', absolute, or '.' paths (incl. via `lensmd which`)
+    root_lens = parse_lens("root.lens.md", "---\nscope: ['**']\n---\n# Root\n- claim\n")
+    for bad_path in ("../outside.py", "/etc/passwd", ".", "a/../b.py", "a//b.py", r"a\b.py"):
+        assert root_lens.relative(bad_path) is None
+        assert not root_lens.covers(bad_path)
+    assert root_lens.covers("pkg/api.py")
+
+    # 6. A commit landing during fetch_caches (after Ctx loads lenses) prevents branch ref writes
+    (repo / "pkg/api.py").write_text("x = 999\n")
+    sh(repo, "git", "commit", "-qam", "before check")
+
+    def commit_during_fetch(self_ctx):
+        (repo / "pkg/api.lens.md").write_text(
+            (repo / "pkg/api.lens.md").read_text() + "- added mid-fetch\n"
+        )
+        sh(repo, "git", "commit", "-qam", "mid-fetch lens commit")
+
+    monkeypatch.setattr(cli.Ctx, "fetch_caches", commit_during_fetch)
+    monkeypatch.setattr(
+        cli, "verify",
+        lambda root, lens_arg, prompt, agent, model, timeout, *, effort=None: lcheck.Result(
+            lens_arg.path, "pass", "ok", cache="m", agent=agent, model=model,
+        ),
+    )
+    sh(repo, "git", "update-ref", "-d", f"{lcache.LOCAL_NS}main")
+    rc = cli.main(["-C", str(repo), "check", "--base", "HEAD~1", "--agent", "claude",
+                   "--force", "--summary", os.devnull])
+    assert rc == 0
+    assert lcache.ref_sha(repo, f"{lcache.LOCAL_NS}main") is None
+
+
 
