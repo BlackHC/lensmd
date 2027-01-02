@@ -83,17 +83,29 @@ lensmd is the thing that enforces lenses, so it gets one too.
   `--report`/`--summary`. Its pass cache lives in the git directory and, per
   branch, in the hidden cache refs (never in any branch's tree); cached passes
   only match when the content fingerprint, agent, model, and effort all match
-  (backends without effort support normalize ignored `effort` to `None`, and
-  under `--verify-witness`, only CI-origin passes skip the judge, and those
-  that were themselves witness-judged must also match the judge model and judge
-  effort), a re-check ending in `fail` or `uncertain` records a negative
+  (backends without effort support normalize ignored `effort` to `None`, under
+  `--verify-witness` only CI-origin passes skip the judge and witness-judged
+  ones must also match judge model/effort, `--strict` requires a `strict`
+  pass, `--fail-on-warning` requires a warning-free pass, and `--audit-witness`
+  on tool-free backends requires a witness-judged pass matching judge
+  model/effort), a re-check ending in `fail` or `uncertain` records a negative
   git-dir entry that blocks prior passes for that fingerprint and configuration
   (until that lens's single git-dir record is replaced) and, unless
-  `--no-write-cache` or no branch name is known (e.g. detached HEAD outside
-  GitHub Actions), removes any local ref pass/witness (while transient `error`
-  verdicts clear the git-dir pass entry and, unless `--no-write-cache` or no
-  branch name is known, remove any local ref pass/witness without tombstoning
-  a valid remote pass), and `--force` bypasses cached passes and witnesses.
+  `--no-write-cache`, dirty in-scope files (or `HEAD` or in-scope content
+  differing between the start and end of the check), or no branch name is known (e.g.
+  detached HEAD outside GitHub Actions), removes any local ref pass/witness
+  (while transient `error` verdicts clear any git-dir `pass` entry—preserving
+  negative tombstones—and, under the same conditions, remove any local ref
+  pass/witness without tombstoning a valid remote pass), and `--force` bypasses
+  cached passes and witnesses.
+  `--fail-on-warning` (also implied by `--strict`) downgrades any `pass` with
+  warning-severity findings to `fail`; `--clean` fails before checking if the
+  working tree or index has any uncommitted or untracked changes;
+  `--audit-witness` (also implied by `--strict`) hydrates newly produced
+  passing witnesses locally and, on tool-free backends, runs the tool-free
+  judge on them (other backends are audited by hydration only; retrying the
+  prover up to `--witness-retries` times on hydration failure or escalation,
+  and failing if still rejected).
   `lensmd new` and `lensmd copilot` are the only other commands that write
   working-tree files. `lensmd copilot` only removes files it generated itself
   (recognised by its marker comment).
@@ -104,6 +116,13 @@ lensmd is the thing that enforces lenses, so it gets one too.
   sparse, parentless snapshot commit at `refs/lensmd/cache/<branch>` on the
   remote. Fetched copies live under `refs/lensmd/origin/`, and unpushed local
   writes under `refs/lensmd/local/`.
+- `lensmd check` never writes cache, pass, or witness entries into
+  `refs/lensmd/local/<branch>` (and marks report rows `dirty: true` so
+  `cache push --from-report` skips them) for a lens whose file or in-scope
+  files have uncommitted or untracked changes, or when `HEAD` or the lens's
+  in-scope content differs between the start and end of the check (those runs
+  only update the clone-local git-dir pass cache), so branch cache refs only
+  ever hold committed snapshots.
 - Reads fall back per file: the branch's cache, then the base branch's. Within
   a branch, local writes are preferred over fetched ones unless the fetched copy
   is provably newer (computed at a descendant commit, per its banner or JSON

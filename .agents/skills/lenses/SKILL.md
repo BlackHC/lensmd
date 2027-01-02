@@ -63,13 +63,17 @@ every claim holds, then run `lensmd check <lens>`.
 lensmd lint                 # lens files parse, scopes are valid (no agent)
 lensmd affected -v          # which lenses your working-tree changes touch
 lensmd check                # verify affected lenses with an agent (claude/codex/agy)
-lensmd cache push           # publish the caches your checks refreshed
+lensmd check --strict --clean  # stringent pre-push check (fail on warnings + audit witness locally)
+lensmd cache push           # publish caches/witnesses refreshed from committed changes
 lensmd copilot              # regenerate .github/instructions/ after editing a lens
 ```
 
 `lensmd check` compares against the merge-base with origin's default branch and
-includes uncommitted files. Use `--base <ref>` to compare against something else.
-A lens that passed and hasn't changed since is skipped (`--force` re-checks it).
+includes uncommitted files. Dirty in-scope working-tree checks only update the
+clone-local pass cache and never write to `refs/lensmd/local/<branch>`; commit
+first before pushing caches/witnesses. Use `--base <ref>` to compare against
+something else. A lens that passed and hasn't changed since is skipped
+(`--force` re-checks it).
 
 If a check fails, read each finding:
 

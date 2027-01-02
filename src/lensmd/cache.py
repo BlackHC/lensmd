@@ -34,13 +34,13 @@ FETCH_REFSPEC = f"+{REMOTE_NS}*:{ORIGIN_NS}*"
 
 
 def _meta_path_re(suffix: str) -> re.Pattern[str]:
-    return re.compile(rf"^(?:[^/]+/)*{re.escape(META_DIR)}/{NAME_PATTERN}{re.escape(suffix)}$")
+    return re.compile(rf"^(?:[^/\r\n]+/)*{re.escape(META_DIR)}/{NAME_PATTERN}{re.escape(suffix)}\Z")
 
 
 CACHE_PATH_RE = _meta_path_re(CACHE_SUFFIX)
 PASS_PATH_RE = _meta_path_re(PASS_SUFFIX)
 WITNESS_PATH_RE = _meta_path_re(WITNESS_SUFFIX)
-COMMIT_RE = re.compile(r"^[0-9a-f]{7,64}$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{7,64}\Z")
 # Inside a snapshot every file lives under this prefix. GitHub refuses app tokens
 # (incl. the Actions GITHUB_TOKEN) that push trees containing .github/workflows/*
 # at the root, even to non-branch refs, and lenses can live in that folder.
@@ -148,7 +148,7 @@ def make_snapshot(root: Path, files: dict[str, str], message: str) -> str:
 # Freshness: newest wins, judged by the commit each cache was computed at
 # --------------------------------------------------------------------------- #
 
-BANNER_RE = re.compile(r"<!-- lensmd cache for \S+ @ ([0-9a-f]{7,64}):")
+BANNER_RE = re.compile(r"<!-- lensmd cache for [^\r\n]+? @ ([0-9a-f]{7,64}):")
 
 
 def banner_commit(text: str | None) -> str | None:
@@ -374,6 +374,8 @@ class PassRecord:
     verified_by: str = ""
     judge_model: str | None = None
     judge_effort: str | None = None
+    strict: bool = False
+    no_warnings: bool = False
 
     @classmethod
     def from_json(cls, data: object) -> PassRecord | None:
@@ -390,6 +392,10 @@ class PassRecord:
         judge_effort = opt_str(data, "judge_effort")
         if JSON_BAD in (lens, model, effort, origin, judge_model, judge_effort):
             return None
+        strict = data.get("strict", False)
+        no_warnings = data.get("no_warnings", False)
+        if not isinstance(strict, bool) or not isinstance(no_warnings, bool):
+            return None
         return cls(
             lens=lens or "",
             fingerprint=fp,
@@ -403,6 +409,8 @@ class PassRecord:
             verified_by=str_or(data, "verified_by"),
             judge_model=judge_model or None,
             judge_effort=judge_effort or None,
+            strict=strict,
+            no_warnings=no_warnings,
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -423,6 +431,10 @@ class PassRecord:
         if self.verified_by == "witness":
             rec["judge_model"] = self.judge_model or None
             rec["judge_effort"] = self.judge_effort or None
+        if self.strict:
+            rec["strict"] = True
+        if self.no_warnings:
+            rec["no_warnings"] = True
         return rec
 
     def matches_config(self, fp: str, agent: str, model: str | None, *,
@@ -441,9 +453,22 @@ class PassRecord:
 
     def matches(self, fp: str, agent: str, model: str | None, *,
                 effort: str | None = None, require_ci: bool = False,
-                judge_model: str | None = None, judge_effort: str | None = None) -> bool:
+                judge_model: str | None = None, judge_effort: str | None = None,
+                require_strict: bool = False, require_no_warnings: bool = False,
+                require_witness_audit: bool = False) -> bool:
         if self.verdict != "pass" or (require_ci and self.origin != "ci"):
             return False
+        if require_strict and not self.strict:
+            return False
+        if require_no_warnings and not self.no_warnings:
+            return False
+        if require_witness_audit:
+            if self.verified_by != "witness":
+                return False
+            if (self.judge_model or None) != (judge_model or None):
+                return False
+            if (self.judge_effort or None) != (judge_effort or None):
+                return False
         return self.matches_config(
             fp, agent, model, effort=effort, require_ci=require_ci,
             judge_model=judge_model, judge_effort=judge_effort,
@@ -790,13 +815,16 @@ def push_files(root: Path, remote: str, branch: str, files: dict[str, str]) -> s
 
 
 def push_local(root: Path, remote: str, branch: str) -> str:
-    """Publish local writes for ``branch``, then clear them."""
+    """Publish local writes for ``branch``, then clear them if unchanged."""
     ref = LOCAL_NS + branch
-    files = snapshot_files(root, ref)
+    local_sha = ref_sha(root, ref)
+    if not local_sha:
+        return "nothing to push"
+    files = snapshot_files(root, local_sha)
     if not files:
         return "nothing to push"
     result = push_files(root, remote, branch, files)
-    git.run(root, "update-ref", "-d", ref)
+    git.run(root, "update-ref", "-d", ref, local_sha, check=False)
     return result
 
 

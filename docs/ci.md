@@ -61,6 +61,7 @@ Within that boundary, the workflow adds defence in depth:
 
 ```bash
 uv run lensmd check                    # vs. merge-base with origin/main, incl. uncommitted
+uv run lensmd check --strict --clean   # adversarial prompt, fail on warnings, audit witness locally, clean tree
 uv run lensmd check --agent codex      # use Codex instead (read-only sandbox)
 uv run lensmd check --agent agy        # use Antigravity CLI (read-only deny rules)
 uv run lensmd check --all --force      # full audit of every lens
@@ -81,13 +82,20 @@ built-in levers to keep CI fast and predictable:
   model match a previous pass. Fixing one failing lens in a 10-lens PR then
   re-checks only that 1 lens. Pass `--force` to ignore cached passes.
 - **Proof-carrying verification (local agentic prover → tool-free CI judge):**
-  run the expensive multi-turn audit locally (e.g., on a subscription) and push
-  its witness (`.lenses/<name>.witness.json`):
+  commit your changes, run the expensive multi-turn audit locally (e.g., on a
+  subscription) with `--strict --clean` (which implies `--fail-on-warning`,
+  `--audit-witness`, and `--witness-retries 1` so the witness is pre-verified
+  by the tool-free judge locally before pushing), and push its witness
+  (`.lenses/<name>.witness.json`):
 
   ```bash
-  uv run lensmd check                    # explores code locally, writes witness
+  uv run lensmd check --strict --clean   # explores code + self-audits witness locally
   uv run lensmd cache push               # publishes cache + witness to refs/lensmd/cache/<branch>
   ```
+
+  Note: `lensmd check` never writes caches or witnesses into
+  `refs/lensmd/local/<branch>` while a lens or its in-scope files have
+  uncommitted changes, so uncommitted edits cannot pollute branch refs.
 
   In CI, pass `--verify-witness` (and optionally `--judge-model` /
   `LENS_JUDGE_MODEL` and `--judge-effort` / `LENS_JUDGE_EFFORT` to tune the

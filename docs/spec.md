@@ -113,7 +113,10 @@ because GitHub refuses workflow-token pushes of any tree with
   fights other branches.
 - **Writing:**
   - `lensmd check` records refreshed caches, pass receipts, and witnesses in
-    `refs/lensmd/local/<branch>`.
+    `refs/lensmd/local/<branch>` once the lens and its in-scope files are
+    committed (dirty in-scope working-tree checks only update the clone-local
+    pass cache in `.git/lensmd-pass-cache.json` and never stamp uncommitted
+    state into branch refs).
   - `lensmd cache push` publishes them.
   - In CI, a separate job publishes caches, pass receipts, and witnesses from
     the check report to `refs/lensmd/cache/<PR branch>`. That job has no
