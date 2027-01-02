@@ -1,0 +1,12 @@
+{
+ "agent": "claude",
+ "checked_at": 1798880491,
+ "commit": "c3047367e9f8",
+ "effort": "medium",
+ "fingerprint": "4dc9491267c8bd3726c46d9683d013123ce97c94957e029c4f26470e9eff4ac2",
+ "lens": "src/lensmd/invariants.lens.md",
+ "model": "claude-opus-5-6",
+ "no_warnings": true,
+ "origin": "ci",
+ "verdict": "pass"
+}
